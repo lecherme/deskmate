@@ -91,7 +91,7 @@ impl Access {
             return Err(err(
                 "READ_ONLY",
                 format!("{shown} is in a folder shared as read-only"),
-                "Tell the user to click 允许修改 next to that folder if they want this. Don't retry.",
+                "Tell the user to open 能看到 at the bottom of the window and click 允许修改 if they want this. Don't retry.",
             ));
         }
         Ok(())

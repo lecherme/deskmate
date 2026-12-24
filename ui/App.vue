@@ -14,6 +14,8 @@ type Ask = { id: string; verb: string; file: string; what: string; content?: str
 
 const files = ref("");
 const folders = ref<Folder[]>([]);
+const foldersOpen = ref(false);
+const folderNames = computed(() => ["工作文件夹", ...folders.value.slice(1).map((f) => f.name + (f.writable ? "" : "（只读）"))].join("、"));
 const entries = ref<Entry[]>([]);
 const asks = ref<Ask[]>([]);
 let answer: (ok: boolean) => void = () => {};
@@ -226,21 +228,6 @@ onMounted(async () => {
       <h1>deskmate</h1>
     </header>
 
-    <section class="folders" aria-label="能访问的文件夹">
-      <details open>
-        <summary>工作文件夹 <span class="muted">~/.deskmate/workspace</span></summary>
-        <pre class="files">{{ files }}</pre>
-      </details>
-      <div v-for="f in folders.slice(1)" :key="f.path" class="folder">
-        <span class="folder-name" :title="f.path">{{ f.name }} <span class="muted">{{ f.writable ? "可修改" : "只读" }}</span></span>
-        <button type="button" class="quiet small" :disabled="busy" @click="changeFolders('set_folder_writable', { path: f.path, writable: !f.writable })">
-          {{ f.writable ? "改回只读" : "允许修改" }}
-        </button>
-        <button type="button" class="quiet small" :disabled="busy" :aria-label="`移除 ${f.name}`" @click="changeFolders('remove_folder', { path: f.path })">移除</button>
-      </div>
-      <button type="button" class="quiet small add" :disabled="busy" title="deskmate 读到的内容会发给 MiniMax 处理" @click="changeFolders('add_folder')">＋ 添加文件夹</button>
-    </section>
-
     <section ref="log" class="log" aria-live="polite">
       <p v-if="!entries.length" class="muted">
         {{ hasKey ? "告诉我要做什么，比如：把这些文件按类型整理好" : "先在下面粘贴 MiniMax key，才能开始。" }}
@@ -296,6 +283,26 @@ onMounted(async () => {
       <input ref="promptBox" v-model="prompt" placeholder="要我做什么？按回车发送" />
       <button class="primary" :disabled="busy || !prompt.trim()">发送</button>
     </form>
+
+    <footer>
+      <div v-if="foldersOpen" id="folders" class="folders">
+        <div class="folder"><span class="folder-name">工作文件夹 <span class="muted">~/.deskmate/workspace，可修改</span></span></div>
+        <pre class="files">{{ files }}</pre>
+        <div v-for="f in folders.slice(1)" :key="f.path" class="folder">
+          <span class="folder-name" :title="f.path">{{ f.name }} <span class="muted">{{ f.writable ? "可修改" : "只读" }}</span></span>
+          <button type="button" class="quiet small" :disabled="busy" @click="changeFolders('set_folder_writable', { path: f.path, writable: !f.writable })">
+            {{ f.writable ? "改回只读" : "允许修改" }}
+          </button>
+          <button type="button" class="quiet small" :disabled="busy" :aria-label="`移除 ${f.name}`" @click="changeFolders('remove_folder', { path: f.path })">移除</button>
+        </div>
+      </div>
+      <div class="footline">
+        <button type="button" class="quiet tiny summary" :aria-expanded="foldersOpen" aria-controls="folders" @click="foldersOpen = !foldersOpen">
+          {{ foldersOpen ? "▾" : "▸" }} 能看到：{{ folderNames }}
+        </button>
+        <button type="button" class="quiet tiny" :disabled="busy" title="deskmate 读到的内容会发给 MiniMax 处理" @click="changeFolders('add_folder')">＋ 添加文件夹</button>
+      </div>
+    </footer>
   </main>
 </template>
 
@@ -348,11 +355,12 @@ onMounted(async () => {
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--color-bg); color: var(--color-text); }
-main { height: 100vh; max-width: 760px; margin: 0 auto; padding: 14px 18px 18px; display: flex; flex-direction: column; gap: 10px; }
+main { height: 100vh; max-width: 760px; margin: 0 auto; padding: 14px 18px 8px; display: flex; flex-direction: column; gap: 10px; }
 h1 { font-size: 1.1rem; margin: 0; }
 pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.85rem/1.6 ui-monospace, monospace; max-height: 220px; overflow: auto; }
-.files { max-height: 110px; }
-.folders { max-height: 34vh; overflow: auto; flex: none; }
+.files { margin: 0 0 4px 12px; max-height: 110px; }
+.folders { max-height: 34vh; overflow: auto; font-size: 0.87rem; padding: 4px 6px 8px; }
+.footline { display: flex; justify-content: space-between; gap: 8px; }
 .folder { display: flex; align-items: center; gap: 2px; }
 .folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 summary { cursor: pointer; }
@@ -400,7 +408,8 @@ button.primary:active { background: var(--color-primary-pressed); }
 button.quiet { background: transparent; color: var(--color-text-secondary); }
 button.quiet:hover { background: var(--color-hover); color: var(--color-text); }
 button.small { font-size: 0.87rem; padding: 4px 10px; }
-button.add { margin-left: -10px; }
+button.tiny { font-size: 0.8rem; padding: 2px 6px; flex: none; }
+button.summary { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.undo { align-self: flex-start; background: var(--color-surface); color: var(--color-primary); }
 button.undo:hover { background: var(--color-hover); }
 button:disabled { opacity: 0.5; cursor: default; pointer-events: none; }
