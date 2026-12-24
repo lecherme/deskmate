@@ -36,6 +36,8 @@ export type RunOptions = {
   tools: Tool[];
   system: string;
   task: string;
+  // Messages from earlier turns, to continue a conversation.
+  history?: Message[];
   ctx: ToolContext;
   maxSteps?: number;
   maxTokens?: number;
@@ -53,7 +55,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
   const system = plan ? `${opts.system}\n\n${PLAN_NOTE}` : opts.system;
   const byName = new Map(opts.tools.map((t) => [t.spec.name, t]));
   const guard = new LoopGuard();
-  const messages: Message[] = [{ role: "user", content: opts.task }];
+  const messages: Message[] = [...(opts.history ?? []), { role: "user", content: opts.task }];
   const usage: Usage = { input: 0, output: 0 };
   let text = "";
 

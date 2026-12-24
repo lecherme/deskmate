@@ -1,6 +1,7 @@
 import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ToolError, type Tool } from "../core/tools.js";
+import { fsSpecs, MAX_LINES } from "./fs-specs.js";
 
 // Resolve a model-supplied path and refuse anything outside the workspace,
 // including escapes through symlinks. M2 replaces this with a fuller policy layer.
@@ -30,18 +31,9 @@ export async function resolveInWorkspace(workspace: string, p: string): Promise<
   return target;
 }
 
-const MAX_LINES = 400;
-
 export const listDir: Tool = {
   kind: "read",
-  spec: {
-    name: "list_dir",
-    description: "List files and folders in a workspace directory. Folders end with '/'.",
-    input_schema: {
-      type: "object",
-      properties: { path: { type: "string", description: "Relative to the workspace root. Default '.'." } },
-    },
-  },
+  spec: fsSpecs.list_dir,
   async run(input: { path?: string }, ctx) {
     const dir = await resolveInWorkspace(ctx.workspace, input.path ?? ".");
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => {
@@ -54,18 +46,7 @@ export const listDir: Tool = {
 
 export const readFileTool: Tool = {
   kind: "read",
-  spec: {
-    name: "read_file",
-    description: `Read a text file. Returns at most ${MAX_LINES} lines; use offset to page through longer files.`,
-    input_schema: {
-      type: "object",
-      properties: {
-        path: { type: "string" },
-        offset: { type: "integer", description: "1-based line to start from. Default 1." },
-      },
-      required: ["path"],
-    },
-  },
+  spec: fsSpecs.read_file,
   async run(input: { path: string; offset?: number }, ctx) {
     const file = await resolveInWorkspace(ctx.workspace, input.path);
     const st = await stat(file).catch(() => null);
@@ -83,15 +64,7 @@ export const readFileTool: Tool = {
 
 export const writeFileTool: Tool = {
   kind: "write",
-  spec: {
-    name: "write_file",
-    description: "Create or overwrite a text file in the workspace. Parent folders are created as needed.",
-    input_schema: {
-      type: "object",
-      properties: { path: { type: "string" }, content: { type: "string" } },
-      required: ["path", "content"],
-    },
-  },
+  spec: fsSpecs.write_file,
   async needsApproval(input: { path: string }, ctx) {
     const file = await resolveInWorkspace(ctx.workspace, input.path);
     return (await lstat(file).catch(() => null)) !== null;
@@ -106,18 +79,7 @@ export const writeFileTool: Tool = {
 
 export const moveFile: Tool = {
   kind: "destructive",
-  spec: {
-    name: "move_file",
-    description: "Move or rename a file or folder inside the workspace. Parent folders of the destination are created as needed. Never overwrites.",
-    input_schema: {
-      type: "object",
-      properties: {
-        from: { type: "string" },
-        to: { type: "string", description: "Full destination path including the file name, not just a folder." },
-      },
-      required: ["from", "to"],
-    },
-  },
+  spec: fsSpecs.move_file,
   async run(input: { from: string; to: string }, ctx) {
     const src = await resolveInWorkspace(ctx.workspace, input.from);
     const dst = await resolveInWorkspace(ctx.workspace, input.to);
@@ -134,11 +96,7 @@ export const moveFile: Tool = {
 
 export const deleteFile: Tool = {
   kind: "destructive",
-  spec: {
-    name: "delete_file",
-    description: "Permanently delete one file from the workspace. Folders are not deleted.",
-    input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
-  },
+  spec: fsSpecs.delete_file,
   async run(input: { path: string }, ctx) {
     const file = await resolveInWorkspace(ctx.workspace, input.path);
     const st = await lstat(file).catch(() => null);

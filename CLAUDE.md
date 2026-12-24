@@ -24,7 +24,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 ## Milestones
 - [x] M1: core loop, fs tools with workspace guard, and 10 tests. A live 8-step file-organizing task passed on MiniMax-M3.
 - [x] M2: harness. Tools have a `kind` (read/write/destructive). `move_file`/`delete_file` are destructive and need approval (denied by default), and so does `write_file` when it would overwrite. Plan mode exposes only read tools. The loop guard warns on the 3rd identical consecutive tool turn and stops on the 5th; no per-tool frequency cap, since that would flag batch moves. 23 tests. Live on MiniMax-M3: plan run left files untouched, craft run moved files and deleted .tmp files, and a denied delete was not retried.
-- [ ] M3: Tauri + Vue UI (chat, workspace picker, live tool trace, settings for model and key), packaged installer.
+- [ ] M3: Tauri + Vue UI (chat, workspace picker, live tool trace, settings for model and key), packaged installer. Done so far: chat with follow-ups, live tool trace, approval cards, in-memory key. `ui/agent.ts` runs the loop from `src/core`; tools are in `src-tauri/src/fs_tools.rs`, mirroring `src/tools/fs.ts` with shared specs in `src/tools/fs-specs.ts`. Missing: stop button, Plan mode, workspace picker, saved settings, Markdown rendering.
 - [ ] M4: skills (`skills/*/SKILL.md`, loaded on demand) and Office docs (pptx/docx/xlsx).
 - [ ] M5: scheduled tasks plus standing orders. Self-learning reviews that propose skill drafts, applied only after approval and undoable.
 - [ ] M6: eval suite (normal tasks, escape attempts, loops, tool failures), scored on MiniMax with cost per accepted task.

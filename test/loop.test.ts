@@ -46,6 +46,16 @@ describe("runAgent", () => {
     expect(last.content).toEqual([{ type: "tool_result", tool_use_id: "t1", content: "hello" }]);
   });
 
+  it("continues from history without changing it", async () => {
+    const workspace = await ws();
+    const first = await runAgent({ model: scripted([text("hi")]).model, tools: [], system: "s", task: "a", ctx: { workspace } });
+    const { model, requests } = scripted([text("again")]);
+    await runAgent({ model, tools: [], system: "s", task: "b", history: first.messages, ctx: { workspace } });
+
+    expect(requests[0].messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(first.messages).toHaveLength(2);
+  });
+
   it("sends thinking blocks back unchanged on the next request", async () => {
     const workspace = await ws();
     const thinking = { type: "thinking", thinking: "check the file first", signature: "sig123" };
