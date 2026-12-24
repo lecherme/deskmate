@@ -2,8 +2,15 @@ import type { ToolSpec } from "./types.js";
 
 export type ToolContext = { workspace: string };
 
+// read: safe in Plan mode. write: changes files (Craft only).
+// destructive: moves or removes user files, so each call needs the user's approval.
+export type ToolKind = "read" | "write" | "destructive";
+
 export interface Tool {
   spec: ToolSpec;
+  kind: ToolKind;
+  // For tools that are only sometimes destructive, e.g. write_file on an existing file.
+  needsApproval?(input: any, ctx: ToolContext): Promise<boolean>;
   run(input: any, ctx: ToolContext): Promise<string>;
 }
 

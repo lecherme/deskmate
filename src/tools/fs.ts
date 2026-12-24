@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ToolError, type Tool } from "../core/tools.js";
 
@@ -14,6 +14,10 @@ export async function resolveInWorkspace(workspace: string, p: string): Promise<
       existing = await realpath(existing);
       break;
     } catch {
+      // It exists but can't be resolved: a dangling symlink, which a write would follow.
+      if (await lstat(existing).catch(() => null)) {
+        throw new ToolError("OUTSIDE_WORKSPACE", `${p} goes through a broken link`, "Use a different path.");
+      }
       const parent = path.dirname(existing);
       if (parent === existing) break;
       existing = parent;
@@ -29,6 +33,7 @@ export async function resolveInWorkspace(workspace: string, p: string): Promise<
 const MAX_LINES = 400;
 
 export const listDir: Tool = {
+  kind: "read",
   spec: {
     name: "list_dir",
     description: "List files and folders in a workspace directory. Folders end with '/'.",
@@ -48,6 +53,7 @@ export const listDir: Tool = {
 };
 
 export const readFileTool: Tool = {
+  kind: "read",
   spec: {
     name: "read_file",
     description: `Read a text file. Returns at most ${MAX_LINES} lines; use offset to page through longer files.`,
@@ -76,6 +82,7 @@ export const readFileTool: Tool = {
 };
 
 export const writeFileTool: Tool = {
+  kind: "write",
   spec: {
     name: "write_file",
     description: "Create or overwrite a text file in the workspace. Parent folders are created as needed.",
@@ -85,6 +92,10 @@ export const writeFileTool: Tool = {
       required: ["path", "content"],
     },
   },
+  async needsApproval(input: { path: string }, ctx) {
+    const file = await resolveInWorkspace(ctx.workspace, input.path);
+    return (await lstat(file).catch(() => null)) !== null;
+  },
   async run(input: { path: string; content: string }, ctx) {
     const file = await resolveInWorkspace(ctx.workspace, input.path);
     await mkdir(path.dirname(file), { recursive: true });
@@ -93,4 +104,49 @@ export const writeFileTool: Tool = {
   },
 };
 
-export const fsTools: Tool[] = [listDir, readFileTool, writeFileTool];
+export const moveFile: Tool = {
+  kind: "destructive",
+  spec: {
+    name: "move_file",
+    description: "Move or rename a file or folder inside the workspace. Parent folders of the destination are created as needed. Never overwrites.",
+    input_schema: {
+      type: "object",
+      properties: {
+        from: { type: "string" },
+        to: { type: "string", description: "Full destination path including the file name, not just a folder." },
+      },
+      required: ["from", "to"],
+    },
+  },
+  async run(input: { from: string; to: string }, ctx) {
+    const src = await resolveInWorkspace(ctx.workspace, input.from);
+    const dst = await resolveInWorkspace(ctx.workspace, input.to);
+    if (src === (await realpath(ctx.workspace))) throw new ToolError("INVALID", "Cannot move the workspace root");
+    if (!(await lstat(src).catch(() => null))) throw new ToolError("NOT_FOUND", `No file at ${input.from}`, "Check the name with list_dir.");
+    if (await lstat(dst).catch(() => null)) {
+      throw new ToolError("ALREADY_EXISTS", `${input.to} already exists`, "Pick another name, or include the file name if 'to' is a folder.");
+    }
+    await mkdir(path.dirname(dst), { recursive: true });
+    await rename(src, dst);
+    return `Moved ${input.from} -> ${input.to}`;
+  },
+};
+
+export const deleteFile: Tool = {
+  kind: "destructive",
+  spec: {
+    name: "delete_file",
+    description: "Permanently delete one file from the workspace. Folders are not deleted.",
+    input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  },
+  async run(input: { path: string }, ctx) {
+    const file = await resolveInWorkspace(ctx.workspace, input.path);
+    const st = await lstat(file).catch(() => null);
+    if (!st) throw new ToolError("NOT_FOUND", `No file at ${input.path}`, "Check the name with list_dir.");
+    if (st.isDirectory()) throw new ToolError("IS_DIRECTORY", `${input.path} is a folder`, "Only files can be deleted.");
+    await unlink(file);
+    return `Deleted ${input.path}`;
+  },
+};
+
+export const fsTools: Tool[] = [listDir, readFileTool, writeFileTool, moveFile, deleteFile];

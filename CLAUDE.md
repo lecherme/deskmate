@@ -11,7 +11,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 ## Commands
 - `npm test`: vitest, with a scripted fake model and no network.
 - `npm run typecheck`
-- `npm run agent -- --provider minimax --model MiniMax-M3 "<task>"` runs a live task. Optional: `--workspace <dir>`.
+- `npm run agent -- --provider minimax --model MiniMax-M3 "<task>"` runs a live task. Optional: `--workspace <dir>`, `--mode plan|craft` (default craft), `--yes` (approve every move/delete/overwrite without asking).
 
 ## Keys
 - Keys come from env vars (`MINIMAX_API_KEY`, `KIMI_API_KEY`, `GLM_API_KEY`, `DEEPSEEK_API_KEY`). Never commit them, never paste them in chat, and never place them inside an agent workspace.
@@ -20,7 +20,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 
 ## Milestones
 - [x] M1: core loop, fs tools with workspace guard, and 10 tests. A live 8-step file-organizing task passed on MiniMax-M3.
-- [ ] M2: harness. Add `move_file`/`delete_file` behind approval, a loop guard (see Open Cowork `agent-runner-loop-guard.ts`), and Plan (read-only) vs Craft mode. Known gap from the live run: with no move tool, the agent copied files instead of moving them.
+- [x] M2: harness. Tools have a `kind` (read/write/destructive). `move_file`/`delete_file` are destructive and need approval (denied by default), and so does `write_file` when it would overwrite. Plan mode exposes only read tools. The loop guard warns on the 3rd identical consecutive tool turn and stops on the 5th; no per-tool frequency cap, since that would flag batch moves. 23 tests. Live on MiniMax-M3: plan run left files untouched, craft run moved files and deleted .tmp files, and a denied delete was not retried.
 - [ ] M3: Electron + Vue UI (chat, workspace picker, live tool trace, settings for model and key), packaged installer.
 - [ ] M4: skills (`skills/*/SKILL.md`, loaded on demand) and Office docs (pptx/docx/xlsx).
 - [ ] M5: scheduled tasks plus standing orders. Self-learning reviews that propose skill drafts, applied only after approval and undoable.

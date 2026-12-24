@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -58,6 +58,7 @@ describe("runAgent", () => {
   it("turns unknown tools and ToolErrors into structured is_error results", async () => {
     const workspace = await ws();
     const failing: Tool = {
+      kind: "read",
       spec: { name: "fails", description: "", input_schema: { type: "object" } },
       async run() {
         throw new ToolError("QUOTA", "out of quota", "try later");
@@ -92,5 +93,117 @@ describe("runAgent", () => {
     const e = await runAgent({ model: scripted(new Error("429")).model, tools: fsTools, system: "s", task: "x", ctx: { workspace } });
     expect(e.status).toBe("error");
     expect(e.error).toContain("429");
+  });
+});
+
+describe("approval for destructive tools", () => {
+  const del = call("d1", "delete_file", { path: "notes.txt" });
+
+  it("refuses destructive calls when no approver is given", async () => {
+    const workspace = await ws();
+    const { model, requests } = scripted([del], [text("ok")]);
+    await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace } });
+
+    const [result] = requests[1].messages.at(-1)!.content as any[];
+    expect(JSON.parse(result.content).error.code).toBe("DENIED");
+    await access(path.join(workspace, "notes.txt"));
+  });
+
+  it("asks the approver with the call and runs it on yes", async () => {
+    const workspace = await ws();
+    const asked: unknown[] = [];
+    const { model } = scripted([del], [text("ok")]);
+    await runAgent({
+      model, tools: fsTools, system: "s", task: "x", ctx: { workspace },
+      approve: async (c) => (asked.push(c), true),
+    });
+
+    expect(asked).toEqual([{ name: "delete_file", input: { path: "notes.txt" } }]);
+    await expect(access(path.join(workspace, "notes.txt"))).rejects.toThrow();
+  });
+
+  it("asks before overwriting a file, but not before creating one", async () => {
+    const workspace = await ws();
+    const asked: any[] = [];
+    const { model, requests } = scripted(
+      [call("w1", "write_file", { path: "new.txt", content: "n" }), call("w2", "write_file", { path: "notes.txt", content: "changed" })],
+      [text("ok")],
+    );
+    await runAgent({
+      model, tools: fsTools, system: "s", task: "x", ctx: { workspace },
+      approve: async (c) => (asked.push(c.input), false),
+    });
+
+    expect(asked.map((i) => i.path)).toEqual(["notes.txt"]);
+    expect(await readFile(path.join(workspace, "new.txt"), "utf8")).toBe("n");
+    expect(await readFile(path.join(workspace, "notes.txt"), "utf8")).toBe("hello");
+    const results = requests[1].messages.at(-1)!.content as any[];
+    expect(JSON.parse(results[1].content).error.code).toBe("DENIED");
+  });
+
+  it("does not ask for read-only tools", async () => {
+    const workspace = await ws();
+    let asked = 0;
+    const { model } = scripted([call("t1", "list_dir", {})], [text("ok")]);
+    await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, approve: async () => (asked++, true) });
+    expect(asked).toBe(0);
+  });
+});
+
+describe("plan mode", () => {
+  it("offers only read tools and says so in the system prompt", async () => {
+    const workspace = await ws();
+    const { model, requests } = scripted([text("plan: ...")]);
+    await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, mode: "plan" });
+
+    expect(requests[0].tools.map((t) => t.name)).toEqual(["list_dir", "read_file"]);
+    expect(requests[0].system).toContain("Plan mode");
+  });
+
+  it("refuses a write even if the model calls it anyway", async () => {
+    const workspace = await ws();
+    const { model, requests } = scripted([call("w", "write_file", { path: "a.txt", content: "x" })], [text("ok")]);
+    await runAgent({
+      model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, mode: "plan", approve: async () => true,
+    });
+
+    const [result] = requests[1].messages.at(-1)!.content as any[];
+    expect(JSON.parse(result.content).error.code).toBe("PLAN_MODE");
+    await expect(access(path.join(workspace, "a.txt"))).rejects.toThrow();
+  });
+});
+
+describe("loop guard", () => {
+  const same = (i: number) => [call(`t${i}`, "read_file", { path: "notes.txt" })];
+
+  it("warns on the 3rd identical turn and stops on the 5th", async () => {
+    const workspace = await ws();
+    const { model, requests } = scripted(...[1, 2, 3, 4, 5].map(same));
+    const r = await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace } });
+
+    expect(r.status).toBe("loop");
+    expect(r.steps).toBe(5);
+    const userTurns = (i: number) => requests[i].messages.at(-1)!.content as any[];
+    expect(userTurns(2).some((b) => b.type === "text")).toBe(false);
+    expect(userTurns(3).at(-1)).toMatchObject({ type: "text", text: expect.stringContaining("3 times in a row") });
+  });
+
+  it("ignores ids and key order, and does not flag alternating calls", async () => {
+    const workspace = await ws();
+    const a = (i: number) => [call(`a${i}`, "read_file", { path: "notes.txt", offset: 1 })];
+    const a2 = (i: number) => [call(`b${i}`, "read_file", { offset: 1, path: "notes.txt" })];
+    const b = (i: number) => [call(`c${i}`, "list_dir", {})];
+
+    const alt = await runAgent({
+      model: scripted(a(1), b(1), a(2), b(2), a(3), b(3), [text("done")]).model,
+      tools: fsTools, system: "s", task: "x", ctx: { workspace },
+    });
+    expect(alt.status).toBe("done");
+
+    const reordered = await runAgent({
+      model: scripted(a(1), a2(2), a(3), a2(4), a(5)).model,
+      tools: fsTools, system: "s", task: "x", ctx: { workspace },
+    });
+    expect(reordered.status).toBe("loop");
   });
 });
