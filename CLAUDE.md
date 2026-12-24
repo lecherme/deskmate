@@ -1,6 +1,6 @@
 # deskmate
 
-A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built to see how far a from-scratch replica can get. Reference implementations (read for ideas, don't copy): DeepSeek Harness `deepseek-ai/deepseek-harness`, OpenClaw `openclaw/openclaw`, Open Cowork `OpenCoworkAI/open-cowork`.
+A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built to see how far a from-scratch replica can get. Reference implementations (read for ideas, don't copy): DeepSeek Harness `deepseek-ai/deepseek-harness`, OpenClaw `openclaw/openclaw`, Open Cowork `OpenCoworkAI/open-cowork`, MiniMax Code `MiniMax-AI/minimax-code` (its technical report covers harness design for MiniMax models).
 
 ## Decisions
 - Target users are non-coders: the product is a Tauri + Vue + TypeScript desktop app. Tauri over Electron to save disk and memory; no bundled Node.js. The agent loop runs as TS in the webview; a thin Rust side owns file operations, the workspace path guard, model requests and the API key. The CLI (`src/cli.ts`) is only a dev harness.
@@ -18,13 +18,13 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 ## Keys
 - Keys come from env vars (`MINIMAX_API_KEY`, `KIMI_API_KEY`, `GLM_API_KEY`, `DEEPSEEK_API_KEY`). Never commit them, never paste them in chat, and never place them inside an agent workspace.
 - Before wiring a new key into the app, ask whether it is pay-as-you-go or a Coding Plan. Coding Plans may forbid use outside coding tools.
-- The desktop app takes the key in its window and holds it in memory only. At launch it reads `MINIMAX_API_KEY`; dev builds also read it from `.env.local` in the repo root (gitignored).
+- The desktop app takes the key in its window and holds it in memory only. At launch it reads `MINIMAX_API_KEY`; dev builds also read it from `.env.local` in the repo root (gitignored). Once a key is set the UI shows no key controls; the form returns when the user asks in chat (`ui/key-talk.ts`, matched locally so a pasted key is never sent) or the API answers 401.
 - Verified base URLs: MiniMax (`api.minimaxi.com/anthropic`) and DeepSeek (official docs). Kimi and GLM are unverified until a live call succeeds.
 
 ## Milestones
 - [x] M1: core loop, fs tools with workspace guard, and 10 tests. A live 8-step file-organizing task passed on MiniMax-M3.
 - [x] M2: harness. Tools have a `kind` (read/write/destructive). `move_file`/`delete_file` are destructive and need approval (denied by default), and so does `write_file` when it would overwrite. Plan mode exposes only read tools. The loop guard warns on the 3rd identical consecutive tool turn and stops on the 5th; no per-tool frequency cap, since that would flag batch moves. 23 tests. Live on MiniMax-M3: plan run left files untouched, craft run moved files and deleted .tmp files, and a denied delete was not retried.
-- [ ] M3: Tauri + Vue UI (chat, workspace picker, live tool trace, settings for model and key), packaged installer. Done so far: chat with follow-ups, live tool trace, approval cards, in-memory key. `ui/agent.ts` runs the loop from `src/core`; tools are in `src-tauri/src/fs_tools.rs`, mirroring `src/tools/fs.ts` with shared specs in `src/tools/fs-specs.ts`. Missing: stop button, Plan mode, workspace picker, saved settings, Markdown rendering.
+- [ ] M3: Tauri + Vue UI (chat, workspace picker, live tool trace, settings for model and key), packaged installer. Done so far: chat with follow-ups, live tool trace, one approval card per model turn (per-file checkboxes), in-memory key. `ui/agent.ts` runs the loop from `src/core`; tools are in `src-tauri/src/fs_tools.rs`, mirroring `src/tools/fs.ts` with shared specs in `src/tools/fs-specs.ts`. Missing: stop button, Plan mode, workspace picker, saved settings, Markdown rendering.
 - [ ] M4: skills (`skills/*/SKILL.md`, loaded on demand) and Office docs (pptx/docx/xlsx).
 - [ ] M5: scheduled tasks plus standing orders. Self-learning reviews that propose skill drafts, applied only after approval and undoable.
 - [ ] M6: eval suite (normal tasks, escape attempts, loops, tool failures), scored on MiniMax with cost per accepted task.

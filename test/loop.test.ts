@@ -125,10 +125,10 @@ describe("approval for destructive tools", () => {
     const { model } = scripted([del], [text("ok")]);
     await runAgent({
       model, tools: fsTools, system: "s", task: "x", ctx: { workspace },
-      approve: async (c) => (asked.push(c), true),
+      approve: async (cs) => cs.map((c) => (asked.push(c), true)),
     });
 
-    expect(asked).toEqual([{ name: "delete_file", input: { path: "notes.txt" } }]);
+    expect(asked).toEqual([{ id: "d1", name: "delete_file", input: { path: "notes.txt" } }]);
     await expect(access(path.join(workspace, "notes.txt"))).rejects.toThrow();
   });
 
@@ -141,7 +141,7 @@ describe("approval for destructive tools", () => {
     );
     await runAgent({
       model, tools: fsTools, system: "s", task: "x", ctx: { workspace },
-      approve: async (c) => (asked.push(c.input), false),
+      approve: async (cs) => cs.map((c) => (asked.push(c.input), false)),
     });
 
     expect(asked.map((i) => i.path)).toEqual(["notes.txt"]);
@@ -151,11 +151,45 @@ describe("approval for destructive tools", () => {
     expect(JSON.parse(results[1].content).error.code).toBe("DENIED");
   });
 
+  it("asks once per turn and applies each answer to its own call", async () => {
+    const workspace = await ws();
+    await writeFile(path.join(workspace, "b.txt"), "B");
+    let asked = 0;
+    const { model } = scripted(
+      [call("m", "move_file", { from: "b.txt", to: "docs/b.txt" }), call("l", "list_dir", {}), call("d", "delete_file", { path: "notes.txt" })],
+      [text("ok")],
+    );
+    await runAgent({
+      model, tools: fsTools, system: "s", task: "x", ctx: { workspace },
+      approve: async (cs) => (asked++, cs.map((c) => c.id === "m")),
+    });
+
+    expect(asked).toBe(1);
+    await access(path.join(workspace, "docs/b.txt"));
+    await access(path.join(workspace, "notes.txt"));
+  });
+
+  it("asks again when an earlier call in the turn creates the file being overwritten", async () => {
+    const workspace = await ws();
+    const asked: string[][] = [];
+    const { model } = scripted(
+      [call("m", "move_file", { from: "notes.txt", to: "new.txt" }), call("w", "write_file", { path: "new.txt", content: "lost" })],
+      [text("ok")],
+    );
+    await runAgent({
+      model, tools: fsTools, system: "s", task: "x", ctx: { workspace },
+      approve: async (cs) => (asked.push(cs.map((c) => c.id)), cs.map((c) => c.id === "m")),
+    });
+
+    expect(asked).toEqual([["m"], ["w"]]);
+    expect(await readFile(path.join(workspace, "new.txt"), "utf8")).toBe("hello");
+  });
+
   it("does not ask for read-only tools", async () => {
     const workspace = await ws();
     let asked = 0;
     const { model } = scripted([call("t1", "list_dir", {})], [text("ok")]);
-    await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, approve: async () => (asked++, true) });
+    await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, approve: async (cs) => (asked++, cs.map(() => true)) });
     expect(asked).toBe(0);
   });
 });
@@ -174,7 +208,7 @@ describe("plan mode", () => {
     const workspace = await ws();
     const { model, requests } = scripted([call("w", "write_file", { path: "a.txt", content: "x" })], [text("ok")]);
     await runAgent({
-      model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, mode: "plan", approve: async () => true,
+      model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, mode: "plan", approve: async (cs) => cs.map(() => true),
     });
 
     const [result] = requests[1].messages.at(-1)!.content as any[];

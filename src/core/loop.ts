@@ -15,8 +15,11 @@ export type RunStatus = "done" | "max_steps" | "truncated" | "error" | "loop";
 // plan: inspect only, no file changes. craft: full tool set.
 export type Mode = "plan" | "craft";
 
-// Asked before every destructive tool call, including overwriting a file. Resolve true to let it run.
-export type Approver = (call: { name: string; input: unknown }) => Promise<boolean>;
+export type ApprovalRequest = { id: string; name: string; input: unknown };
+
+// Asked before destructive tool calls, including overwriting a file. Gets all such calls
+// of one model turn together and resolves one answer per call, in order; true lets it run.
+export type Approver = (calls: ApprovalRequest[]) => Promise<boolean[]>;
 
 export type AgentEvent =
   | { type: "assistant"; content: ContentBlock[] }
@@ -93,9 +96,10 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
       return { status: "loop", text, messages, steps: step, usage, error: `same tool calls repeated ${guard.count} times` };
     }
 
+    const decided = await askForAll(calls, byName, ctx, plan, opts.approve);
     const results: ContentBlock[] = [];
     for (const call of calls) {
-      const result = await runTool(byName.get(call.name), call, ctx, plan, opts.approve);
+      const result = await runTool(byName.get(call.name), call, ctx, plan, opts.approve, decided);
       results.push(result);
       onEvent?.({ type: "tool_result", name: call.name, result });
     }
@@ -113,12 +117,39 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
 const PLAN_NOTE =
   "You are in Plan mode: you can look at files but not change them. Investigate, then reply with a concrete step-by-step plan for the user to approve.";
 
+async function needsApproval(tool: Tool, call: ToolUseBlock, ctx: ToolContext): Promise<boolean> {
+  return tool.kind === "destructive" || !!(await tool.needsApproval?.(call.input, ctx));
+}
+
+const request = (c: ToolUseBlock): ApprovalRequest => ({ id: c.id, name: c.name, input: c.input });
+
+// One question for everything in this turn that needs approval. Returns call id -> answer.
+async function askForAll(
+  calls: ToolUseBlock[],
+  byName: Map<string, Tool>,
+  ctx: ToolContext,
+  plan: boolean,
+  approve: Approver | undefined,
+): Promise<Map<string, boolean>> {
+  const asking: ToolUseBlock[] = [];
+  for (const call of calls) {
+    const tool = byName.get(call.name);
+    if (!tool || (plan && tool.kind !== "read")) continue;
+    // A failing check isn't approval: runTool repeats it and reports the error.
+    if (await needsApproval(tool, call, ctx).catch(() => false)) asking.push(call);
+  }
+  if (asking.length === 0) return new Map();
+  const answers = (await approve?.(asking.map(request))) ?? [];
+  return new Map(asking.map((c, i) => [c.id, answers[i] === true]));
+}
+
 async function runTool(
   tool: Tool | undefined,
   call: ToolUseBlock,
   ctx: ToolContext,
   plan: boolean,
   approve: Approver | undefined,
+  decided: Map<string, boolean>,
 ): Promise<ToolResultBlock> {
   const fail = (code: string, message: string, hint?: string): ToolResultBlock => ({
     type: "tool_result",
@@ -131,8 +162,10 @@ async function runTool(
     return fail("PLAN_MODE", `${call.name} changes files and is not allowed in Plan mode`, "Describe this step in your plan instead.");
   }
   try {
-    const ask = tool.kind === "destructive" || (await tool.needsApproval?.(call.input, ctx));
-    if (ask && !(await approve?.({ name: call.name, input: call.input }))) {
+    // Checked again here: an earlier call in this turn may have created the file this one overwrites.
+    let ok = decided.get(call.id);
+    if (ok === undefined && (await needsApproval(tool, call, ctx))) ok = (await approve?.([request(call)]))?.[0] === true;
+    if (ok === false) {
       return fail("DENIED", `The user did not approve ${call.name}`, "Do not retry the same call. Continue without it or ask the user.");
     }
     return { type: "tool_result", tool_use_id: call.id, content: await tool.run(call.input, ctx) };

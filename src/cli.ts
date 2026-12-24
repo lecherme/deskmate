@@ -27,7 +27,7 @@ const task = positionals.join(" ");
 if (!task) throw new Error("give a task");
 if (values.mode !== "plan" && values.mode !== "craft") throw new Error("--mode must be plan or craft");
 
-const approve: Approver = async ({ name, input }) => {
+const ask = async (name: string, input: unknown) => {
   if (values.yes) return true;
   // Don't dump the whole new file content into the prompt.
   const what = name === "write_file" ? `overwrite ${(input as { path: string }).path}` : `${name} ${JSON.stringify(input)}`;
@@ -35,6 +35,11 @@ const approve: Approver = async ({ name, input }) => {
   const answer = await rl.question(`  ? allow ${what} [y/N] `);
   rl.close();
   return answer.trim().toLowerCase() === "y";
+};
+const approve: Approver = async (calls) => {
+  const answers: boolean[] = [];
+  for (const c of calls) answers.push(await ask(c.name, c.input));
+  return answers;
 };
 
 await mkdir(values.workspace!, { recursive: true });

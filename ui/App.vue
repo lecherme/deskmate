@@ -1,26 +1,36 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
-import { nextTick, onMounted, ref } from "vue";
-import type { AgentEvent, RunStatus } from "../src/core/loop.js";
+import { computed, nextTick, onMounted, ref } from "vue";
+import type { AgentEvent, ApprovalRequest, RunStatus } from "../src/core/loop.js";
 import type { Message, TextBlock, ToolUseBlock } from "../src/core/types.js";
 import { runTask } from "./agent.js";
+import { isKeyTalk } from "./key-talk.js";
 
-type Step = { kind: "step"; id: string; label: string; state: "running" | "ok" | "failed" | "denied"; detail: string };
+type State = "waiting" | "ok" | "failed" | "denied";
+type Step = { kind: "step"; id: string; name: string; label: string; state: State; detail: string };
 type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step;
-type Pending = { label: string; content?: string; answer: (ok: boolean) => void };
+type Ask = { id: string; verb: string; file: string; what: string; danger: boolean; content?: string; checked: boolean };
 
 const files = ref("");
 const entries = ref<Entry[]>([]);
-const pending = ref<Pending>();
+const asks = ref<Ask[]>([]);
+let answer: (ok: boolean) => void = () => {};
 const prompt = ref("");
 const busy = ref(false);
 const keyInput = ref("");
 const hasKey = ref(true);
+const editingKey = ref(false);
+const keyBox = ref<HTMLInputElement>();
 const promptBox = ref<HTMLInputElement>();
 const log = ref<HTMLElement>();
 let history: Message[] = [];
 
-const STATE = { running: "等待中", ok: "完成", failed: "没成功", denied: "你没有同意" };
+const STATE: Record<State, { icon: string; text: string }> = {
+  waiting: { icon: "·", text: "" },
+  ok: { icon: "✓", text: "" },
+  failed: { icon: "!", text: "没成功" },
+  denied: { icon: "–", text: "按你的意思跳过了" },
+};
 const STOPPED: Record<Exclude<RunStatus, "done">, string> = {
   max_steps: "步数用完了，任务可能没做完。",
   truncated: "回答太长，被截断了。",
@@ -28,15 +38,54 @@ const STOPPED: Record<Exclude<RunStatus, "done">, string> = {
   error: "调用模型出错了。",
 };
 
+const base = (p: string) => p.split("/").pop() || p;
+const dir = (p: string) => p.split("/").slice(0, -1).join("/");
+const place = (d: string) => (d && d !== "." ? `「${d}」` : "最外层");
+
+// Models sometimes leave out arguments, so nothing here may assume they are present.
+function moveText(from: string, to: string): string {
+  if (dir(from) === dir(to)) return `改名为 ${base(to)}`;
+  return `移到${place(dir(to))}` + (base(from) === base(to) ? "" : `，并改名为 ${base(to)}`);
+}
+
 function describe(name: string, input: any): string {
+  const path = String(input?.path ?? ".");
   switch (name) {
-    case "list_dir": return `查看文件夹 ${input.path ?? "."}`;
-    case "read_file": return `读取 ${input.path}`;
-    case "write_file": return `写入 ${input.path}`;
-    case "move_file": return `移动 ${input.from} → ${input.to}`;
-    case "delete_file": return `永久删除 ${input.path}`;
+    case "list_dir": return path === "." ? "看看工作文件夹" : `看看文件夹 ${path}`;
+    case "read_file": return `读 ${path}`;
+    case "write_file": return `写 ${path}`;
+    case "move_file": return `${base(String(input?.from))} ${moveText(String(input?.from), String(input?.to))}`;
+    case "delete_file": return `删除 ${path}`;
     default: return name;
   }
+}
+
+function toAsk({ id, name, input }: ApprovalRequest): Ask {
+  const i = input as any;
+  const common = { id, checked: true };
+  if (name === "move_file") {
+    const from = String(i?.from), to = String(i?.to);
+    return { ...common, verb: dir(from) === dir(to) ? "改名" : "移动", file: from, what: moveText(from, to), danger: false };
+  }
+  if (name === "write_file") {
+    return { ...common, verb: "替换", file: String(i?.path), what: "换成新内容，原内容会丢失", danger: true, content: String(i?.content) };
+  }
+  return { ...common, verb: "删除", file: String(i?.path), what: "永久删除，无法恢复", danger: true };
+}
+
+// "移动 3 个、删除 1 个", from the rows still ticked.
+const chosen = computed(() => {
+  const counts = new Map<string, number>();
+  for (const a of asks.value) if (a.checked) counts.set(a.verb, (counts.get(a.verb) ?? 0) + 1);
+  return [...counts].map(([verb, n]) => `${verb} ${n} 个`).join("、");
+});
+
+// While the card is open it already lists these steps.
+const shown = computed(() => entries.value.filter((e) => !(e.kind === "step" && asks.value.some((a) => a.id === e.id))));
+
+function detailOf(name: string, result: { content: string; is_error?: boolean }): string {
+  if (result.is_error) return JSON.parse(result.content).error.message;
+  return name === "list_dir" || name === "read_file" ? result.content : "";
 }
 
 async function refreshFiles() {
@@ -59,7 +108,7 @@ function onEvent(e: AgentEvent) {
       if (b.type === "text" && (b as TextBlock).text.trim()) add({ kind: "assistant", text: (b as TextBlock).text.trim() });
       if (b.type === "tool_use") {
         const c = b as ToolUseBlock;
-        add({ kind: "step", id: c.id, label: describe(c.name, c.input), state: "running", detail: "" });
+        add({ kind: "step", id: c.id, name: c.name, label: describe(c.name, c.input), state: "waiting", detail: "" });
       }
     }
     return;
@@ -67,26 +116,25 @@ function onEvent(e: AgentEvent) {
   const step = entries.value.find((x): x is Step => x.kind === "step" && x.id === e.result.tool_use_id);
   if (!step) return;
   step.state = !e.result.is_error ? "ok" : e.result.content.includes('"code":"DENIED"') ? "denied" : "failed";
-  step.detail = e.result.content;
+  step.detail = step.state === "denied" ? "" : detailOf(e.name, e.result);
 }
 
-function approve({ name, input }: { name: string; input: any }): Promise<boolean> {
+function approve(calls: ApprovalRequest[]): Promise<boolean[]> {
+  asks.value = calls.map(toAsk);
+  scrollDown();
   return new Promise((resolve) => {
-    pending.value = {
-      label: name === "write_file" ? `覆盖 ${input.path}` : describe(name, input),
-      content: name === "write_file" ? input.content : undefined,
-      answer: (ok) => {
-        pending.value = undefined;
-        resolve(ok);
-      },
+    answer = (ok) => {
+      const answers = asks.value.map((a) => ok && a.checked);
+      asks.value = [];
+      resolve(answers);
     };
-    scrollDown();
   });
 }
 
 async function send() {
   const task = prompt.value.trim();
   if (!task || busy.value) return;
+  if (isKeyTalk(task)) return editKey("好，在下面粘贴新的 key 就行。");
   prompt.value = "";
   busy.value = true;
   await add({ kind: "user", text: task });
@@ -97,10 +145,24 @@ async function send() {
   if (r.status !== "done") {
     // An aborted turn can end mid tool call, which the API would reject next time, so it isn't kept.
     const forgot = r.status === "truncated" ? "" : "这一轮它不会记住，可以重新说一遍。";
-    await add({ kind: "notice", text: [STOPPED[r.status], r.error, forgot].filter(Boolean).join("\n") });
+    if (r.error?.startsWith("401")) await editKey("这个 key 用不了，可能填错了或已失效。请在下面换一个。");
+    else await add({ kind: "notice", text: [STOPPED[r.status], r.error, forgot].filter(Boolean).join("\n") });
   }
   busy.value = false;
   await refreshFiles();
+  (keyBox.value ?? promptBox.value)?.focus();
+}
+
+// The message that led here stays in the prompt box, so cancelling loses nothing.
+async function editKey(why: string) {
+  editingKey.value = true;
+  await add({ kind: "assistant", text: why });
+  keyBox.value?.focus();
+}
+
+async function closeKey() {
+  editingKey.value = false;
+  await nextTick();
   promptBox.value?.focus();
 }
 
@@ -108,8 +170,9 @@ async function saveKey() {
   await invoke("set_key", { key: keyInput.value });
   keyInput.value = "";
   hasKey.value = await invoke<boolean>("has_key");
-  await nextTick();
-  promptBox.value?.focus();
+  if (isKeyTalk(prompt.value)) prompt.value = "";
+  await add({ kind: "assistant", text: "key 设置好了。" });
+  await closeKey();
 }
 
 onMounted(async () => {
@@ -122,11 +185,10 @@ onMounted(async () => {
   <main>
     <header>
       <h1>deskmate</h1>
-      <button v-if="hasKey" type="button" :disabled="busy" @click="hasKey = false">更换 key</button>
     </header>
 
     <details open>
-      <summary>工作文件夹 ~/.deskmate/workspace</summary>
+      <summary class="muted">工作文件夹 ~/.deskmate/workspace</summary>
       <pre class="files">{{ files }}</pre>
     </details>
 
@@ -134,31 +196,48 @@ onMounted(async () => {
       <p v-if="!entries.length" class="muted">
         {{ hasKey ? "告诉我要做什么，比如：把这些文件按类型整理好" : "先在下面粘贴 MiniMax key，才能开始。" }}
       </p>
-      <template v-for="(e, i) in entries" :key="i">
-        <details v-if="e.kind === 'step'" class="step" :class="e.state">
-          <summary>{{ e.label }} · {{ STATE[e.state] }}</summary>
-          <pre>{{ e.detail }}</pre>
-        </details>
+      <template v-for="(e, i) in shown" :key="i">
+        <component :is="e.detail ? 'details' : 'div'" v-if="e.kind === 'step'" class="step" :class="e.state">
+          <component :is="e.detail ? 'summary' : 'div'" class="line">
+            <span class="icon" aria-hidden="true">{{ STATE[e.state].icon }}</span>
+            <span>{{ e.label }}<template v-if="STATE[e.state].text">，{{ STATE[e.state].text }}</template></span>
+          </component>
+          <pre v-if="e.detail">{{ e.detail }}</pre>
+        </component>
         <div v-else :class="e.kind">{{ e.text }}</div>
       </template>
 
-      <div v-if="pending" class="approval" role="alertdialog" aria-label="需要你同意">
-        <strong>允许{{ pending.label }}吗？</strong>
-        <details v-if="pending.content !== undefined">
-          <summary>查看新内容</summary>
-          <pre>{{ pending.content }}</pre>
-        </details>
-        <div class="actions">
-          <button type="button" class="primary" @click="pending.answer(true)">允许</button>
-          <button type="button" @click="pending.answer(false)">拒绝</button>
+      <Transition name="rise">
+        <div v-if="asks.length" class="ask" role="group" aria-labelledby="ask-title">
+          <p id="ask-title" class="ask-title">我打算这样做，可以吗？</p>
+          <ul>
+            <li v-for="a in asks" :key="a.id">
+              <label>
+                <input v-model="a.checked" type="checkbox" />
+                <span class="ask-text">
+                  <span class="file">{{ a.file }}</span>
+                  <span class="what" :class="{ danger: a.danger }">{{ a.what }}</span>
+                </span>
+              </label>
+              <details v-if="a.content !== undefined">
+                <summary>看看新内容</summary>
+                <pre>{{ a.content }}</pre>
+              </details>
+            </li>
+          </ul>
+          <div class="actions">
+            <button type="button" class="primary" :disabled="!chosen" @click="answer(true)">{{ chosen ? `好，${chosen}` : "没有选中的" }}</button>
+            <button type="button" class="quiet" @click="answer(false)">都先不要</button>
+          </div>
         </div>
-      </div>
-      <p v-else-if="busy" class="muted">正在处理…</p>
+      </Transition>
+      <p v-if="busy && !asks.length" class="muted thinking">正在处理…</p>
     </section>
 
-    <form v-if="!hasKey" @submit.prevent="saveKey">
-      <input v-model="keyInput" type="password" autocomplete="off" placeholder="粘贴 MiniMax key，按回车（关闭应用后需要重新输入）" />
+    <form v-if="!hasKey || editingKey" @submit.prevent="saveKey">
+      <input ref="keyBox" v-model="keyInput" type="password" autocomplete="off" placeholder="粘贴 MiniMax key，按回车（关闭应用后需要重新输入）" />
       <button class="primary" :disabled="!keyInput.trim()">确定</button>
+      <button v-if="hasKey" type="button" class="quiet" @click="closeKey">取消</button>
     </form>
     <form v-else @submit.prevent="send">
       <input ref="promptBox" v-model="prompt" placeholder="要我做什么？按回车发送" />
@@ -168,35 +247,101 @@ onMounted(async () => {
 </template>
 
 <style>
+/* One brand green plus neutrals tinted toward it. Components use the role tokens only. */
 :root {
   color-scheme: light dark;
   font: 15px/1.6 system-ui, sans-serif;
-  --line: #8885;
-  --soft: #8882;
-  --accent: #2f6f5e;
-  --bad: #c0392b;
+  --green-50: #edf5f2;
+  --green-300: #8cc4b3;
+  --green-400: #6db09c;
+  --green-600: #2f6f5e;
+  --green-700: #265b4d;
+  --green-800: #1d483d;
+  --grey-0: #ffffff;
+  --grey-50: #f5f8f7;
+  --grey-100: #e9eeec;
+  --grey-200: #d9e0dd;
+  --grey-500: #5d6b66;
+  --grey-900: #1b2320;
+
+  --color-bg: var(--grey-0);
+  --color-surface: var(--grey-50);
+  --color-hover: var(--grey-100);
+  --color-border: var(--grey-200);
+  --color-text: var(--grey-900);
+  --color-text-secondary: var(--grey-500);
+  --color-primary: var(--green-600);
+  --color-primary-hover: var(--green-700);
+  --color-primary-pressed: var(--green-800);
+  --color-on-primary: var(--grey-0);
+  --color-error: #b3372a;
+  --shadow: 0 1px 2px rgb(27 60 50 / 0.06), 0 8px 24px rgb(27 60 50 / 0.1);
 }
-@media (prefers-color-scheme: dark) { :root { --bad: #ff8a7a; } }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-bg: #191e1c;
+    --color-surface: #232a27;
+    --color-hover: #2d3531;
+    --color-border: #36403c;
+    --color-text: #e6ebe9;
+    --color-text-secondary: #9daaa5;
+    --color-primary: var(--green-400);
+    --color-primary-hover: var(--green-300);
+    --color-primary-pressed: var(--green-300);
+    --color-on-primary: #10201b;
+    --color-error: #f0948a;
+    --shadow: 0 8px 24px rgb(8 18 14 / 0.4);
+  }
+}
 * { box-sizing: border-box; }
-body { margin: 0; }
-main { height: 100vh; max-width: 760px; margin: 0 auto; padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; }
-header { display: flex; justify-content: space-between; align-items: center; }
-h1 { font-size: 1.2rem; margin: 0; }
-pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.85rem; max-height: 220px; overflow: auto; }
+body { margin: 0; background: var(--color-bg); color: var(--color-text); }
+main { height: 100vh; max-width: 760px; margin: 0 auto; padding: 14px 18px 18px; display: flex; flex-direction: column; gap: 10px; }
+h1 { font-size: 1.1rem; margin: 0; }
+pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.85rem/1.6 ui-monospace, monospace; max-height: 220px; overflow: auto; }
 .files { max-height: 110px; }
 summary { cursor: pointer; }
-.log { flex: 1; min-height: 0; overflow: auto; border-block: 1px solid var(--line); padding: 10px 0; display: flex; flex-direction: column; gap: 8px; }
+.muted { color: var(--color-text-secondary); }
+
+.log { flex: 1; min-height: 0; overflow: auto; margin: 0 -18px; padding: 12px 18px 20px; display: flex; flex-direction: column; gap: 10px; }
 .log > * { flex-shrink: 0; margin: 0; }
 .user, .assistant, .notice { white-space: pre-wrap; overflow-wrap: anywhere; }
-.user { align-self: flex-end; max-width: 85%; background: var(--soft); border-radius: 10px; padding: 6px 12px; }
-.notice, .failed summary { color: var(--bad); }
-.step { font-size: 0.9rem; opacity: 0.85; }
-.muted { opacity: 0.65; }
-.approval { border: 1px solid var(--accent); border-radius: 10px; padding: 12px; }
-.actions { display: flex; gap: 8px; margin-top: 10px; }
+.user { align-self: flex-end; max-width: 85%; background: var(--color-hover); border-radius: 16px 16px 4px 16px; padding: 8px 14px; }
+.notice { color: var(--color-error); }
+
+.step { font-size: 0.9rem; color: var(--color-text-secondary); }
+.step .line { display: flex; gap: 8px; list-style: none; }
+.step .line::-webkit-details-marker { display: none; }
+.step summary.line:hover { color: var(--color-text); }
+.step pre { margin-left: 22px; }
+.icon { width: 14px; text-align: center; flex: none; }
+.failed .icon { color: var(--color-error); font-weight: 700; }
+
+.ask { background: var(--color-surface); border-radius: 18px; box-shadow: var(--shadow); padding: 18px; }
+.ask-title { margin: 0 0 8px; font-weight: 600; }
+.ask ul { list-style: none; margin: 0 -8px; padding: 0; max-height: 40vh; overflow: auto; }
+.ask label { display: flex; align-items: flex-start; gap: 12px; padding: 8px; border-radius: 10px; cursor: pointer; }
+.ask label:hover { background: var(--color-hover); }
+.ask input[type="checkbox"] { flex: none; width: 17px; height: 17px; margin: 4px 0 0; accent-color: var(--color-primary); }
+.ask-text { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 16px; overflow-wrap: anywhere; }
+.what { font-size: 0.87rem; color: var(--color-text-secondary); }
+.what.danger { color: var(--color-error); }
+.ask li details { margin: 0 8px 8px 37px; font-size: 0.87rem; }
+label:has(input:not(:checked)) .ask-text { opacity: 0.55; }
+label:has(input:not(:checked)) .file { text-decoration: line-through; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+
+.rise-enter-active { transition: opacity 0.22s ease-out, transform 0.22s ease-out; }
+.rise-enter-from { opacity: 0; transform: translateY(10px); }
+@media (prefers-reduced-motion: reduce) { .rise-enter-active { transition: none; } }
+
 form { display: flex; gap: 8px; }
-input { flex: 1; min-width: 0; font: inherit; padding: 8px 10px; }
-button { font: inherit; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); color: inherit; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button:disabled { opacity: 0.45; }
+form input { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 12px; padding: 9px 14px; }
+button { font: inherit; padding: 8px 16px; border: 0; border-radius: 12px; cursor: pointer; transition: background 0.15s; }
+button.primary { background: var(--color-primary); color: var(--color-on-primary); }
+button.primary:hover { background: var(--color-primary-hover); }
+button.primary:active { background: var(--color-primary-pressed); }
+button.quiet { background: transparent; color: var(--color-text-secondary); }
+button.quiet:hover { background: var(--color-hover); color: var(--color-text); }
+button:disabled { opacity: 0.5; cursor: default; pointer-events: none; }
+:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
 </style>
