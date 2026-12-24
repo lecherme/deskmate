@@ -29,7 +29,7 @@ const model: ModelClient = {
   async complete(req) {
     const res = await invoke<any>("complete", {
       body: {
-        model: "MiniMax-M3",
+        model: "MiniMax-M4",
         system: req.system,
         max_tokens: req.maxTokens,
         messages: req.messages,

@@ -5,7 +5,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 ## Decisions
 - Target users are non-coders: the product is a Tauri + Vue + TypeScript desktop app. Tauri over Electron to save disk and memory; no bundled Node.js. The agent loop runs as TS in the webview; a thin Rust side owns file operations, the workspace path guard, model requests and the API key. The CLI (`src/cli.ts`) is only a dev harness.
 - One model adapter in Anthropic Messages format (`src/core/model.ts`). MiniMax, DeepSeek, Kimi and GLM all expose Anthropic-compatible endpoints.
-- Main dev and eval model: **MiniMax-M3**, a mid-tier model. Design for it, not Claude: narrow tools, structured errors, short context. Keep thinking blocks intact between tool calls.
+- The app uses **MiniMax-M4**. **MiniMax-M3**, a mid-tier model, stays as the comparison model in evals: the harness should also work on it. Design for these, not Claude: narrow tools, structured errors, short context. Keep thinking blocks intact between tool calls.
 - The agent's working folder defaults to `~/.deskmate/workspace` and stays outside this repo.
 
 ## Commands
@@ -13,7 +13,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 - `npm run typecheck`
 - `npm run tauri dev` runs the desktop app; `npm run tauri build` packages it. `cargo test` in `src-tauri/` runs the Rust tests.
 - The `build` workflow on GitHub Actions makes a macOS arm64 dmg (artifact on the run page). It is started by hand; day to day, use `npm run tauri dev` on the Mac. It is ad-hoc signed, so macOS blocks the first open.
-- `npm run agent -- --provider minimax --model MiniMax-M3 "<task>"` runs a live task. Optional: `--workspace <dir>`, `--mode plan|craft` (default craft), `--yes` (approve every move/delete/overwrite without asking).
+- `npm run agent -- --provider minimax --model MiniMax-M4 "<task>"` runs a live task. Optional: `--workspace <dir>`, `--mode plan|craft` (default craft), `--yes` (approve every move/delete/overwrite without asking).
 
 ## Keys
 - Keys come from env vars (`MINIMAX_API_KEY`, `KIMI_API_KEY`, `GLM_API_KEY`, `DEEPSEEK_API_KEY`). Never commit them, never paste them in chat, and never place them inside an agent workspace.
