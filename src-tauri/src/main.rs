@@ -13,8 +13,28 @@ use tauri::{Manager, State};
 
 struct Workspace(PathBuf);
 
-// Held in memory only: gone when the app closes. Starts from MINIMAX_API_KEY if set.
+// Held in memory only: gone when the app closes. Starts from initial_key().
 struct ApiKey(Mutex<Option<String>>);
+
+// MINIMAX_API_KEY from the environment or, in dev builds only, from .env.local in the repo root.
+fn initial_key() -> Option<String> {
+    let from_env = std::env::var("MINIMAX_API_KEY").ok().filter(|k| !k.is_empty());
+    if from_env.is_some() || !cfg!(debug_assertions) {
+        return from_env;
+    }
+    let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../.env.local")).ok()?;
+    key_in(&file)
+}
+
+fn key_in(env_file: &str) -> Option<String> {
+    let value = env_file.lines().find_map(|line| {
+        let line = line.trim();
+        let (name, value) = line.strip_prefix("export ").unwrap_or(line).split_once('=')?;
+        (name.trim() == "MINIMAX_API_KEY").then_some(value)
+    })?;
+    let value = value.trim().trim_matches(['"', '\'']);
+    (!value.is_empty()).then(|| value.to_string())
+}
 
 // The tool commands take the same argument names as the specs in src/tools/fs-specs.ts.
 #[tauri::command(async)]
@@ -88,10 +108,22 @@ fn main() {
             app.manage(Workspace(root));
             Ok(())
         })
-        .manage(ApiKey(Mutex::new(std::env::var("MINIMAX_API_KEY").ok())))
+        .manage(ApiKey(Mutex::new(initial_key())))
         .invoke_handler(tauri::generate_handler![
             list_dir, read_file, write_file, move_file, delete_file, file_exists, has_key, set_key, complete
         ])
         .run(tauri::generate_context!())
         .expect("failed to start deskmate");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_in;
+
+    #[test]
+    fn reads_key_from_env_file() {
+        assert_eq!(key_in("# note\nOTHER=1\nMINIMAX_API_KEY=abc\n").as_deref(), Some("abc"));
+        assert_eq!(key_in("export MINIMAX_API_KEY = \"abc\"").as_deref(), Some("abc"));
+        assert_eq!(key_in("#MINIMAX_API_KEY=abc\nMINIMAX_API_KEY=\n"), None);
+    }
 }

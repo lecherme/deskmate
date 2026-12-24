@@ -18,7 +18,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 ## Keys
 - Keys come from env vars (`MINIMAX_API_KEY`, `KIMI_API_KEY`, `GLM_API_KEY`, `DEEPSEEK_API_KEY`). Never commit them, never paste them in chat, and never place them inside an agent workspace.
 - Before wiring a new key into the app, ask whether it is pay-as-you-go or a Coding Plan. Coding Plans may forbid use outside coding tools.
-- The desktop app takes the key in its window and holds it in memory only (or reads `MINIMAX_API_KEY` at launch).
+- The desktop app takes the key in its window and holds it in memory only. At launch it reads `MINIMAX_API_KEY`; dev builds also read it from `.env.local` in the repo root (gitignored).
 - Verified base URLs: MiniMax (`api.minimaxi.com/anthropic`) and DeepSeek (official docs). Kimi and GLM are unverified until a live call succeeds.
 
 ## Milestones
