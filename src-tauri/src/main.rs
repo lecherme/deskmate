@@ -29,13 +29,23 @@ impl Shared {
 // Moves made since the app started, newest last.
 struct MoveLog(Mutex<Vec<Moved>>);
 
-// Held in memory only: gone when the app closes. Starts from initial_key().
+// The key in use. Starts from initial_key(); set_key() replaces it.
 struct ApiKey(Mutex<Option<String>>);
 
-// MINIMAX_API_KEY from the environment or, in dev builds only, from .env.local in the repo root.
+// Where packaged builds remember the key: the system's own password store.
+// Dev builds stay out of it, because macOS would ask for permission again after every rebuild.
+fn keychain() -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("io.github.lecherme.deskmate", "MINIMAX_API_KEY")
+}
+
+// Packaged builds: the remembered key, else MINIMAX_API_KEY from the environment.
+// Dev builds: the environment, else .env.local in the repo root.
 fn initial_key() -> Option<String> {
     let from_env = std::env::var("MINIMAX_API_KEY").ok().filter(|k| !k.is_empty());
-    if from_env.is_some() || !cfg!(debug_assertions) {
+    if !cfg!(debug_assertions) {
+        return keychain().and_then(|k| k.get_password()).ok().or(from_env);
+    }
+    if from_env.is_some() {
         return from_env;
     }
     let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../.env.local")).ok()?;
@@ -210,10 +220,19 @@ fn has_key(state: State<ApiKey>) -> bool {
     state.0.lock().unwrap().is_some()
 }
 
-#[tauri::command]
-fn set_key(state: State<ApiKey>, key: String) {
+// Uses the key from now on and says whether it is remembered for the next start.
+// An error means only the remembering failed.
+#[tauri::command(async)]
+fn set_key(state: State<ApiKey>, key: String) -> Result<bool, String> {
     let key = key.trim();
-    *state.0.lock().unwrap() = (!key.is_empty()).then(|| key.to_string());
+    if key.is_empty() {
+        return Err("the key is empty".into());
+    }
+    *state.0.lock().unwrap() = Some(key.to_string());
+    if cfg!(debug_assertions) {
+        return Ok(false);
+    }
+    keychain().and_then(|k| k.set_password(key)).map(|_| true).map_err(|e| e.to_string())
 }
 
 // Wakes the running request, if any, so that stopping also closes the connection.

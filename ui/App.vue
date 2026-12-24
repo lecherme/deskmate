@@ -251,11 +251,14 @@ async function closeKey() {
 }
 
 async function saveKey() {
-  await invoke("set_key", { key: keyInput.value });
+  const text = await invoke<boolean>("set_key", { key: keyInput.value }).then(
+    (kept) => (kept ? "key 设置好了，以后打开不用再填。" : "key 设置好了。这是开发版，关闭后不会记住。"),
+    (e) => `key 这次可以用，但没能存进系统，下次打开要重新填：${e}`,
+  );
   keyInput.value = "";
   hasKey.value = await invoke<boolean>("has_key");
   if (isKeyTalk(prompt.value)) prompt.value = "";
-  await add({ kind: "assistant", text: "key 设置好了。" });
+  await add({ kind: "assistant", text });
   await closeKey();
 }
 
@@ -324,7 +327,7 @@ onMounted(async () => {
     </section>
 
     <form v-if="!hasKey || editingKey" @submit.prevent="saveKey">
-      <input ref="keyBox" v-model="keyInput" type="password" autocomplete="off" placeholder="粘贴 MiniMax key，按回车（关闭应用后需要重新输入）" />
+      <input ref="keyBox" v-model="keyInput" type="password" autocomplete="off" placeholder="粘贴 MiniMax key，按回车" />
       <button class="primary" :disabled="!keyInput.trim()">确定</button>
       <button v-if="hasKey" type="button" class="quiet" @click="cancelKey">取消</button>
     </form>
