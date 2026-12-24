@@ -12,7 +12,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 - `npm test`: vitest, with a scripted fake model and no network.
 - `npm run typecheck`
 - `npm run tauri dev` runs the desktop app; `npm run tauri build` packages it. `cargo test` in `src-tauri/` runs the Rust tests.
-- Pushing to `main` builds a macOS arm64 dmg on GitHub Actions (artifact on the run page). It is ad-hoc signed, so macOS blocks the first open.
+- The `build` workflow on GitHub Actions makes a macOS arm64 dmg (artifact on the run page). It is started by hand; day to day, use `npm run tauri dev` on the Mac. It is ad-hoc signed, so macOS blocks the first open.
 - `npm run agent -- --provider minimax --model MiniMax-M3 "<task>"` runs a live task. Optional: `--workspace <dir>`, `--mode plan|craft` (default craft), `--yes` (approve every move/delete/overwrite without asking).
 
 ## Keys

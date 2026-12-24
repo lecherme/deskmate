@@ -1,8 +1,6 @@
 # Builds an unsigned (ad-hoc) macOS app for Apple silicon. Download it from the run page.
 name: build
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
