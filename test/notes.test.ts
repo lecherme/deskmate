@@ -1,0 +1,12 @@
+import { expect, it } from "vitest";
+import { foldersNote, stripNotes, UNDO_NOTE } from "../ui/notes.js";
+
+it("hides notes from the chat but keeps the user's own text", () => {
+  const folders = [
+    { path: "/home/me/ws", name: "ws", writable: true },
+    { path: "/home/me/Desktop", name: "Desktop", writable: false },
+  ];
+  expect(foldersNote(folders)).toContain("/home/me/Desktop (read-only)");
+  expect(stripNotes(UNDO_NOTE + foldersNote(folders) + "第一段\n\n第二段")).toBe("第一段\n\n第二段");
+  expect(stripNotes("普通消息\n\n[deskmate] 不是开头")).toBe("普通消息\n\n[deskmate] 不是开头");
+});

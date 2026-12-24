@@ -10,7 +10,7 @@ import type {
   Usage,
 } from "./types.js";
 
-export type RunStatus = "done" | "max_steps" | "truncated" | "error" | "loop";
+export type RunStatus = "done" | "max_steps" | "truncated" | "error" | "loop" | "stopped";
 
 // plan: inspect only, no file changes. craft: full tool set.
 export type Mode = "plan" | "craft";
@@ -50,10 +50,12 @@ export type RunOptions = {
   onEvent?: (e: AgentEvent) => void;
   // Called with each message this run adds to the conversation, starting with the task.
   onMessage?: (m: Message) => void;
+  // Aborting ends the run: tools that haven't started are skipped, and the model is told so.
+  signal?: AbortSignal;
 };
 
 export async function runAgent(opts: RunOptions): Promise<RunResult> {
-  const { model, ctx, onEvent } = opts;
+  const { model, ctx, onEvent, signal } = opts;
   const maxSteps = opts.maxSteps ?? 30;
   const plan = opts.mode === "plan";
   const tools = plan ? opts.tools.filter((t) => t.kind === "read") : opts.tools;
@@ -70,6 +72,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
   let text = "";
 
   for (let step = 1; step <= maxSteps; step++) {
+    if (signal?.aborted) return { status: "stopped", text, messages, steps: step - 1, usage };
     let res;
     try {
       res = await model.complete({
@@ -79,6 +82,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
         maxTokens: opts.maxTokens ?? 8192,
       });
     } catch (e) {
+      if (signal?.aborted) return { status: "stopped", text, messages, steps: step, usage };
       return { status: "error", text, messages, steps: step, usage, error: String(e) };
     }
     usage.input += res.usage.input;
@@ -106,7 +110,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
     const decided = await askForAll(calls, byName, ctx, plan, opts.approve);
     const results: ContentBlock[] = [];
     for (const call of calls) {
-      const result = await runTool(byName.get(call.name), call, ctx, plan, opts.approve, decided);
+      const result = await runTool(byName.get(call.name), call, ctx, plan, opts.approve, decided, signal);
       results.push(result);
       onEvent?.({ type: "tool_result", name: call.name, result });
     }
@@ -157,6 +161,7 @@ async function runTool(
   plan: boolean,
   approve: Approver | undefined,
   decided: Map<string, boolean>,
+  signal: AbortSignal | undefined,
 ): Promise<ToolResultBlock> {
   const fail = (code: string, message: string, hint?: string): ToolResultBlock => ({
     type: "tool_result",
@@ -164,6 +169,7 @@ async function runTool(
     is_error: true,
     content: JSON.stringify({ error: { code, message, ...(hint && { hint }) } }),
   });
+  if (signal?.aborted) return fail("STOPPED", `The user stopped the run before ${call.name} started; nothing was done`);
   if (!tool) return fail("UNKNOWN_TOOL", `No tool named ${call.name}`, "Use one of the listed tools.");
   if (plan && tool.kind !== "read") {
     return fail("PLAN_MODE", `${call.name} changes files and is not allowed in Plan mode`, "Describe this step in your plan instead.");

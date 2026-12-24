@@ -1,16 +1,12 @@
 // Turns conversation messages into what the chat shows. Used both live and for saved
 // chats, so the screen always matches what the model remembers.
 import type { Message, TextBlock, ToolResultBlock, ToolUseBlock } from "../src/core/types.js";
-import type { Folder } from "./agent.js";
+import { stripNotes, type Folder } from "./notes.js";
 
-export type State = "waiting" | "ok" | "failed" | "denied";
+export type State = "waiting" | "ok" | "failed" | "denied" | "stopped";
 type Step = { kind: "step"; id: string; name: string; label: string; state: State; detail: string };
 export type Undo = { kind: "undo"; count: number; done: boolean };
 export type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step | Undo;
-
-// Goes in front of the user's next message after an undo; not shown in the chat.
-export const UNDO_NOTE =
-  "[deskmate] The user undid the most recent moves you made; look at the folders again before relying on file locations.\n\n";
 
 const base = (p: string) => p.split("/").pop() || p;
 const dir = (p: string) => p.split("/").slice(0, -1).join("/");
@@ -50,7 +46,7 @@ function detailOf(name: string, result: { content: string; is_error?: boolean })
 // Adds one message to the entries and returns how many files it reports as moved.
 export function show(entries: Entry[], m: Message, folders: Folder[]): number {
   if (typeof m.content === "string") {
-    if (m.role === "user") entries.push({ kind: "user", text: m.content.replace(UNDO_NOTE, "") });
+    if (m.role === "user") entries.push({ kind: "user", text: stripNotes(m.content) });
     return 0;
   }
   let moved = 0;
@@ -65,8 +61,9 @@ export function show(entries: Entry[], m: Message, folders: Folder[]): number {
       const result = b as ToolResultBlock;
       const step = entries.findLast((e): e is Step => e.kind === "step" && e.id === result.tool_use_id);
       if (!step) continue;
-      step.state = !result.is_error ? "ok" : result.content.includes('"code":"DENIED"') ? "denied" : "failed";
-      step.detail = step.state === "denied" ? "" : detailOf(step.name, result);
+      const code = result.is_error ? JSON.parse(result.content).error.code : "";
+      step.state = !code ? "ok" : code === "DENIED" ? "denied" : code === "STOPPED" ? "stopped" : "failed";
+      step.detail = step.state === "denied" || step.state === "stopped" ? "" : detailOf(step.name, result);
       if (step.name === "move_file" && step.state === "ok") moved++;
     }
   }

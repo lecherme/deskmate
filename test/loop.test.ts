@@ -255,3 +255,31 @@ describe("loop guard", () => {
     expect(reordered.status).toBe("loop");
   });
 });
+
+describe("stopping", () => {
+  it("skips tools that haven't started and tells the model which", async () => {
+    const workspace = await ws();
+    const stop = new AbortController();
+    const first: Tool = { kind: "read", spec: { name: "first", description: "", input_schema: { type: "object" } }, run: async () => (stop.abort(), "ran") };
+    const { model, requests } = scripted([call("a", "first", {}), call("d", "delete_file", { path: "notes.txt" })]);
+    const r = await runAgent({
+      model, tools: [first, ...fsTools], system: "s", task: "x", ctx: { workspace }, signal: stop.signal,
+      approve: async (cs) => cs.map(() => true),
+    });
+
+    expect(r.status).toBe("stopped");
+    expect(requests).toHaveLength(1);
+    const results = r.messages.at(-1)!.content as any[];
+    expect(results[0].content).toBe("ran");
+    expect(JSON.parse(results[1].content).error.code).toBe("STOPPED");
+    await access(path.join(workspace, "notes.txt"));
+  });
+
+  it("reports a cancelled model request as stopped, not as an error", async () => {
+    const workspace = await ws();
+    const stop = new AbortController();
+    const model: ModelClient = { complete: async () => { stop.abort(); throw new Error("cancelled"); } };
+    const r = await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, signal: stop.signal });
+    expect(r.status).toBe("stopped");
+  });
+});

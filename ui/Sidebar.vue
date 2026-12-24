@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import type { Folder } from "./agent.js";
+import type { Folder } from "./notes.js";
 import type { ChatInfo } from "./chats.js";
 
 const props = defineProps<{ chats: ChatInfo[]; folders: Folder[]; current: string; busy: boolean }>();

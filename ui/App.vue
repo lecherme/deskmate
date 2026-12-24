@@ -4,11 +4,12 @@ import { computed, nextTick, onMounted, ref } from "vue";
 import type { ApprovalRequest, RunStatus } from "../src/core/loop.js";
 import { repairHistory } from "../src/core/history.js";
 import type { Message } from "../src/core/types.js";
-import { runTask, type Folder } from "./agent.js";
+import { runTask } from "./agent.js";
+import { foldersNote, UNDO_NOTE, type Folder } from "./notes.js";
 import { hasPastedKey, hideKeys, isKeyTalk } from "./key-talk.js";
 import { deleteChat, listChats, readChat, saveRecord, type ChatInfo, type ChatRecord } from "./chats.js";
 import Sidebar from "./Sidebar.vue";
-import { short, show, UNDO_NOTE, type Entry, type State, type Undo } from "./transcript.js";
+import { short, show, type Entry, type State, type Undo } from "./transcript.js";
 
 type Ask = { id: string; verb: string; file: string; what: string; content?: string; checked: boolean };
 
@@ -28,6 +29,10 @@ const keyBox = ref<HTMLInputElement>();
 const promptBox = ref<HTMLInputElement>();
 const log = ref<HTMLElement>();
 let history: Message[] = [];
+let promptFolders: Folder[] = []; // what this chat's system prompt says; fixed once it starts
+let knownFolders: Folder[] = []; // what the model was last told
+let stopper: AbortController | undefined;
+const stopping = ref(false);
 let undoNote = ""; // UNDO_NOTE after an undo, until the next message carries it
 const chats = ref<ChatInfo[]>([]);
 const chatId = ref(""); // empty until the first message creates the file
@@ -41,8 +46,9 @@ const STATE: Record<State, { icon: string; text: string }> = {
   ok: { icon: "✓", text: "" },
   failed: { icon: "!", text: "没成功" },
   denied: { icon: "–", text: "按你的意思跳过了" },
+  stopped: { icon: "–", text: "停止了，没有做" },
 };
-const STOPPED: Record<Exclude<RunStatus, "done">, string> = {
+const STOPPED: Record<Exclude<RunStatus, "done" | "stopped">, string> = {
   max_steps: "步数用完了，任务可能没做完。",
   truncated: "回答太长，被截断了。",
   loop: "它一直在重复同样的操作，已自动停止。",
@@ -127,6 +133,7 @@ async function openChat(chat: ChatInfo) {
   if (!records) return;
   newChat(chat.meta.folder as Folder);
   chatId.value = chat.id;
+  promptFolders = knownFolders = chat.meta.folders ?? folders.value;
   const messages: Message[] = [];
   const restored: Entry[] = [];
   for (const r of records) {
@@ -135,6 +142,8 @@ async function openChat(chat: ChatInfo) {
       messages.push(m);
       if (typeof m.content === "string") undoNote = "";
       show(restored, m, folders.value);
+    } else if (r.type === "folders") {
+      knownFolders = r.folders;
     } else if (r.type === "undo") {
       undoNote = UNDO_NOTE;
       restored.push({ kind: "assistant", text: r.text });
@@ -157,6 +166,7 @@ function approve(calls: ApprovalRequest[]): Promise<boolean[]> {
   scrollDown();
   return new Promise((resolve) => {
     answer = (ok) => {
+      answer = () => {};
       const answers = asks.value.map((a) => ok && a.checked);
       asks.value = [];
       resolve(answers);
@@ -175,19 +185,36 @@ async function send() {
   busy.value = true;
   if (!chatId.value) {
     chatId.value = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    await save({ type: "meta", title: task.split("\n")[0].slice(0, 40), folder: chatFolder.value });
+    promptFolders = knownFolders = folders.value;
+    await save({ type: "meta", title: task.split("\n")[0].slice(0, 40), folder: chatFolder.value, folders: folders.value });
     chats.value = await listChats();
   }
-  const text = undoNote + task;
+  let text = undoNote + task;
   undoNote = "";
+  if (JSON.stringify(knownFolders) !== JSON.stringify(folders.value)) {
+    knownFolders = folders.value;
+    text = foldersNote(folders.value) + text;
+    await save({ type: "folders", folders: folders.value });
+  }
+  stopper = new AbortController();
   let moved = 0;
-  const r = await runTask(text, folders.value, chatFolder.value.path, history, approve, (m) => {
-    void save({ type: "message", ...m });
-    moved += show(entries.value, m, folders.value);
-    void scrollDown();
+  const r = await runTask({
+    task: text,
+    history,
+    promptFolders,
+    about: chatFolder.value.path,
+    approve,
+    signal: stopper.signal,
+    onMessage(m) {
+      void save({ type: "message", ...m });
+      moved += show(entries.value, m, folders.value);
+      void scrollDown();
+    },
   });
+  stopping.value = false;
   history = repairHistory(r.messages);
-  if (r.status !== "done") {
+  if (r.status === "stopped") await add({ kind: "assistant", text: "已停止，做完的部分会保留。" });
+  else if (r.status !== "done") {
     if (r.error?.startsWith("401")) await editKey("这个 key 用不了，可能填错了或已失效。请在下面换一个。");
     else await add({ kind: "notice", text: [STOPPED[r.status], r.error].filter(Boolean).join("\n") });
   }
@@ -196,6 +223,12 @@ async function send() {
   chats.value = await listChats();
   await refreshFiles();
   (keyBox.value ?? promptBox.value)?.focus();
+}
+
+function stop() {
+  stopping.value = true;
+  stopper?.abort();
+  answer(false); // closes the approval card if it is open
 }
 
 // The message that led here stays in the prompt box, so cancelling loses nothing.
@@ -295,7 +328,8 @@ onMounted(async () => {
     </form>
     <form v-else @submit.prevent="send">
       <input ref="promptBox" v-model="prompt" placeholder="要我做什么？按回车发送" />
-      <button class="primary" :disabled="busy || !prompt.trim()">发送</button>
+      <button v-if="busy" type="button" class="stop" :disabled="stopping" @click="stop">{{ stopping ? "停止中…" : "停止" }}</button>
+      <button v-else class="primary" :disabled="!prompt.trim()">发送</button>
     </form>
 
     <footer>
@@ -422,6 +456,8 @@ button { font: inherit; padding: 8px 16px; border: 0; border-radius: 12px; curso
 button.primary { background: var(--color-primary); color: var(--color-on-primary); }
 button.primary:hover { background: var(--color-primary-hover); }
 button.primary:active { background: var(--color-primary-pressed); }
+button.stop { background: var(--color-hover); color: var(--color-text); }
+button.stop:hover { background: var(--color-border); }
 button.quiet { background: transparent; color: var(--color-text-secondary); }
 button.quiet:hover { background: var(--color-hover); color: var(--color-text); }
 button.icon-button { padding: 4px 10px; margin-left: -10px; }

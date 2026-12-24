@@ -216,11 +216,26 @@ fn set_key(state: State<ApiKey>, key: String) {
     *state.0.lock().unwrap() = (!key.is_empty()).then(|| key.to_string());
 }
 
+// Wakes the running request, if any, so that stopping also closes the connection.
+struct Cancel(tokio::sync::Notify);
+
+#[tauri::command]
+fn cancel_request(cancel: State<Cancel>) {
+    cancel.0.notify_waiters();
+}
+
 // Sends one Messages API request. It is made here, not in the webview:
 // the UI can set the key but not read it back.
 #[tauri::command]
-async fn complete(state: State<'_, ApiKey>, body: Value) -> Result<Value, String> {
+async fn complete(state: State<'_, ApiKey>, cancel: State<'_, Cancel>, body: Value) -> Result<Value, String> {
     let key = state.0.lock().unwrap().clone().ok_or("API key is not set")?;
+    tokio::select! {
+        result = post(key, body) => result,
+        _ = cancel.0.notified() => Err("stopped".into()),
+    }
+}
+
+async fn post(key: String, body: Value) -> Result<Value, String> {
     let res = reqwest::Client::new()
         .post("https://api.minimaxi.com/anthropic/v1/messages")
         .timeout(Duration::from_secs(300))
@@ -250,12 +265,13 @@ fn main() {
             app.manage(Shared(Mutex::new(Access { home, folders })));
             Ok(())
         })
+        .manage(Cancel(tokio::sync::Notify::new()))
         .manage(MoveLog(Mutex::new(Vec::new())))
         .manage(ApiKey(Mutex::new(initial_key())))
         .invoke_handler(tauri::generate_handler![
             list_dir, read_file, write_file, move_file, undo_moves, delete_file, file_exists,
             list_folders, add_folder, set_folder_writable, remove_folder,
-            list_chats, read_chat, append_chat, delete_chat, has_key, set_key, complete
+            list_chats, read_chat, append_chat, delete_chat, has_key, set_key, complete, cancel_request
         ])
         .run(tauri::generate_context!())
         .expect("failed to start deskmate");
