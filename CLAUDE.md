@@ -3,7 +3,7 @@
 A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built to see how far a from-scratch replica can get. Reference implementations (read for ideas, don't copy): DeepSeek Harness `deepseek-ai/deepseek-harness`, OpenClaw `openclaw/openclaw`, Open Cowork `OpenCoworkAI/open-cowork`.
 
 ## Decisions
-- Target users are non-coders: the product is an Electron + Vue + TypeScript desktop app. The CLI (`src/cli.ts`) is only a dev harness.
+- Target users are non-coders: the product is a Tauri + Vue + TypeScript desktop app. Tauri over Electron to save disk and memory; no bundled Node.js. The agent loop runs as TS in the webview; a thin Rust side owns file operations, the workspace path guard, model requests and the API key. The CLI (`src/cli.ts`) is only a dev harness.
 - One model adapter in Anthropic Messages format (`src/core/model.ts`). MiniMax, DeepSeek, Kimi and GLM all expose Anthropic-compatible endpoints.
 - Main dev and eval model: **MiniMax-M3**, a mid-tier model. Design for it, not Claude: narrow tools, structured errors, short context. Keep thinking blocks intact between tool calls.
 - The agent's working folder defaults to `~/.deskmate/workspace` and stays outside this repo.
@@ -21,7 +21,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 ## Milestones
 - [x] M1: core loop, fs tools with workspace guard, and 10 tests. A live 8-step file-organizing task passed on MiniMax-M3.
 - [x] M2: harness. Tools have a `kind` (read/write/destructive). `move_file`/`delete_file` are destructive and need approval (denied by default), and so does `write_file` when it would overwrite. Plan mode exposes only read tools. The loop guard warns on the 3rd identical consecutive tool turn and stops on the 5th; no per-tool frequency cap, since that would flag batch moves. 23 tests. Live on MiniMax-M3: plan run left files untouched, craft run moved files and deleted .tmp files, and a denied delete was not retried.
-- [ ] M3: Electron + Vue UI (chat, workspace picker, live tool trace, settings for model and key), packaged installer.
+- [ ] M3: Tauri + Vue UI (chat, workspace picker, live tool trace, settings for model and key), packaged installer.
 - [ ] M4: skills (`skills/*/SKILL.md`, loaded on demand) and Office docs (pptx/docx/xlsx).
 - [ ] M5: scheduled tasks plus standing orders. Self-learning reviews that propose skill drafts, applied only after approval and undoable.
 - [ ] M6: eval suite (normal tasks, escape attempts, loops, tool failures), scored on MiniMax with cost per accepted task.
