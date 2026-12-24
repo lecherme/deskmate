@@ -48,6 +48,8 @@ export type RunOptions = {
   // Without an approver, destructive calls are refused.
   approve?: Approver;
   onEvent?: (e: AgentEvent) => void;
+  // Called with each message this run adds to the conversation, starting with the task.
+  onMessage?: (m: Message) => void;
 };
 
 export async function runAgent(opts: RunOptions): Promise<RunResult> {
@@ -58,7 +60,12 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
   const system = plan ? `${opts.system}\n\n${PLAN_NOTE}` : opts.system;
   const byName = new Map(opts.tools.map((t) => [t.spec.name, t]));
   const guard = new LoopGuard();
-  const messages: Message[] = [...(opts.history ?? []), { role: "user", content: opts.task }];
+  const messages: Message[] = [...(opts.history ?? [])];
+  const push = (m: Message) => {
+    messages.push(m);
+    opts.onMessage?.(m);
+  };
+  push({ role: "user", content: opts.task });
   const usage: Usage = { input: 0, output: 0 };
   let text = "";
 
@@ -77,7 +84,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
     usage.input += res.usage.input;
     usage.output += res.usage.output;
     // Keep every block, including thinking, exactly as the model sent it.
-    messages.push({ role: "assistant", content: res.content });
+    push({ role: "assistant", content: res.content });
     onEvent?.({ type: "assistant", content: res.content });
 
     text = res.content
@@ -109,7 +116,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
         text: `[deskmate] You have made the same tool calls ${guard.count} times in a row and got the same kind of result. Do not repeat them. Try a different approach, or stop and tell the user what is blocking you.`,
       });
     }
-    messages.push({ role: "user", content: results });
+    push({ role: "user", content: results });
   }
   return { status: "max_steps", text, messages, steps: maxSteps, usage };
 }

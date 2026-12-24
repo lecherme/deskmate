@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { computed, nextTick, onMounted, ref } from "vue";
-import type { AgentEvent, ApprovalRequest, RunStatus } from "../src/core/loop.js";
-import type { Message, TextBlock, ToolUseBlock } from "../src/core/types.js";
+import type { ApprovalRequest, RunStatus } from "../src/core/loop.js";
+import { repairHistory } from "../src/core/history.js";
+import type { Message } from "../src/core/types.js";
 import { runTask, type Folder } from "./agent.js";
 import { hasPastedKey, hideKeys, isKeyTalk } from "./key-talk.js";
+import { deleteChat, listChats, readChat, saveRecord, type ChatInfo, type ChatRecord } from "./chats.js";
+import Sidebar from "./Sidebar.vue";
+import { short, show, UNDO_NOTE, type Entry, type State, type Undo } from "./transcript.js";
 
-type State = "waiting" | "ok" | "failed" | "denied";
-type Step = { kind: "step"; id: string; name: string; label: string; state: State; detail: string };
-type Undo = { kind: "undo"; count: number; done: boolean };
-type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step | Undo;
 type Ask = { id: string; verb: string; file: string; what: string; content?: string; checked: boolean };
 
 const files = ref("");
@@ -28,8 +28,11 @@ const keyBox = ref<HTMLInputElement>();
 const promptBox = ref<HTMLInputElement>();
 const log = ref<HTMLElement>();
 let history: Message[] = [];
-let moved = 0; // successful moves in the current turn
-let undoNote = ""; // tells the model about an undo with the next message
+let undoNote = ""; // UNDO_NOTE after an undo, until the next message carries it
+const chats = ref<ChatInfo[]>([]);
+const chatId = ref(""); // empty until the first message creates the file
+const chatFolder = ref<Pick<Folder, "path" | "name">>({ path: "", name: "" });
+const sidebarOpen = ref(window.innerWidth >= 760);
 // A message the user cancelled the key form for: it was meant as an ordinary one.
 let notKeyTalk = "";
 
@@ -46,39 +49,9 @@ const STOPPED: Record<Exclude<RunStatus, "done">, string> = {
   error: "调用模型出错了。",
 };
 
-const base = (p: string) => p.split("/").pop() || p;
-const dir = (p: string) => p.split("/").slice(0, -1).join("/");
-const place = (d: string) => (d && d !== "." ? `「${d}」` : "工作文件夹");
-
-// Full paths are long; show them from the shared folder's name on.
-function short(p: string): string {
-  const f = folders.value.find((f) => p === f.path || p.startsWith(`${f.path}/`));
-  if (!f) return p;
-  return f === folders.value[0] ? p.slice(f.path.length + 1) || "." : f.name + p.slice(f.path.length);
-}
-
-// Models sometimes leave out arguments, so nothing here may assume they are present.
-function moveText(from: string, to: string): string {
-  if (dir(from) === dir(to)) return `改名为 ${base(to)}`;
-  return `移到${place(dir(to))}` + (base(from) === base(to) ? "" : `，并改名为 ${base(to)}`);
-}
-
-function describe(name: string, input: any): string {
-  const path = short(String(input?.path ?? "."));
-  const from = short(String(input?.from)), to = short(String(input?.to));
-  switch (name) {
-    case "list_dir": return path === "." ? "看看工作文件夹" : `看看文件夹 ${path}`;
-    case "read_file": return `读 ${path}`;
-    case "write_file": return `写 ${path}`;
-    case "move_file": return `${base(from)} ${moveText(from, to)}`;
-    case "delete_file": return `删除 ${path}`;
-    default: return name;
-  }
-}
-
 function toAsk({ id, name, input }: ApprovalRequest): Ask {
   const i = input as any;
-  const common = { id, checked: true, file: short(String(i?.path)) };
+  const common = { id, checked: true, file: short(String(i?.path), folders.value) };
   if (name === "write_file") return { ...common, verb: "替换", what: "换成新内容，原内容会丢失", content: String(i?.content) };
   return { ...common, verb: "删除", what: "永久删除，无法恢复" };
 }
@@ -96,13 +69,9 @@ const undoable = computed(() => entries.value.filter((e): e is Undo => e.kind ==
 // While the card is open it already lists these steps.
 const shown = computed(() => entries.value.filter((e) => !(e.kind === "step" && asks.value.some((a) => a.id === e.id))));
 
-function detailOf(name: string, result: { content: string; is_error?: boolean }): string {
-  if (result.is_error) return JSON.parse(result.content).error.message;
-  return name === "list_dir" || name === "read_file" ? result.content : "";
-}
-
 async function refreshFiles() {
   folders.value = await invoke<Folder[]>("list_folders");
+  if (!chatFolder.value.path) chatFolder.value = folders.value[0];
   files.value = await invoke<string>("list_dir", { path: "." }).catch((e) => `出错了：${e.message ?? e}`);
 }
 
@@ -124,29 +93,63 @@ async function scrollDown() {
 async function undo(entry: Undo) {
   entry.done = true;
   const failed = await invoke<string[]>("undo_moves", { count: entry.count });
-  undoNote = "[deskmate] The user undid the most recent moves you made; look at the folders again before relying on file locations.\n\n";
+  undoNote = UNDO_NOTE;
   const back = entry.count - failed.length;
-  await add({ kind: "assistant", text: back ? `已撤销，${back} 个已放回原处。` : "没能还原。" });
+  const text = back ? `已撤销，${back} 个已放回原处。` : "没能还原。";
+  await add({ kind: "assistant", text });
+  await save({ type: "undo", text });
   if (failed.length) await add({ kind: "notice", text: `这些没能放回去，可能已被改动，或原来的位置有了同名文件：\n${failed.join("\n")}` });
   await refreshFiles();
 }
 
-function onEvent(e: AgentEvent) {
-  if (e.type === "assistant") {
-    for (const b of e.content) {
-      if (b.type === "text" && (b as TextBlock).text.trim()) add({ kind: "assistant", text: (b as TextBlock).text.trim() });
-      if (b.type === "tool_use") {
-        const c = b as ToolUseBlock;
-        add({ kind: "step", id: c.id, name: c.name, label: describe(c.name, c.input), state: "waiting", detail: "" });
-      }
+let saveFailed = false;
+async function save(record: ChatRecord) {
+  await saveRecord(chatId.value, record).catch(async (e) => {
+    if (!saveFailed) await add({ kind: "notice", text: `聊天记录没能保存：${e}` });
+    saveFailed = true;
+  });
+}
+
+function newChat(folder = folders.value[0]) {
+  if (busy.value) return;
+  chatId.value = "";
+  chatFolder.value = { path: folder.path, name: folder.name };
+  entries.value = [];
+  history = [];
+  undoNote = "";
+  if (window.innerWidth < 760) sidebarOpen.value = false;
+  promptBox.value?.focus();
+}
+
+async function openChat(chat: ChatInfo) {
+  if (busy.value || chat.id === chatId.value) return;
+  const records = await readChat(chat.id).catch((e) => void add({ kind: "notice", text: `打不开这个对话：${e}` }));
+  if (!records) return;
+  newChat(chat.meta.folder as Folder);
+  chatId.value = chat.id;
+  const messages: Message[] = [];
+  const restored: Entry[] = [];
+  for (const r of records) {
+    if (r.type === "message") {
+      const m = { role: r.role, content: r.content };
+      messages.push(m);
+      if (typeof m.content === "string") undoNote = "";
+      show(restored, m, folders.value);
+    } else if (r.type === "undo") {
+      undoNote = UNDO_NOTE;
+      restored.push({ kind: "assistant", text: r.text });
     }
-    return;
   }
-  if (e.name === "move_file" && !e.result.is_error) moved++;
-  const step = entries.value.find((x): x is Step => x.kind === "step" && x.id === e.result.tool_use_id);
-  if (!step) return;
-  step.state = !e.result.is_error ? "ok" : e.result.content.includes('"code":"DENIED"') ? "denied" : "failed";
-  step.detail = step.state === "denied" ? "" : detailOf(e.name, e.result);
+  for (const e of restored) if (e.kind === "step" && e.state === "waiting") e.state = "failed";
+  entries.value = restored;
+  history = repairHistory(messages);
+  await scrollDown();
+}
+
+async function removeChat(chat: ChatInfo) {
+  await deleteChat(chat.id).catch((e) => add({ kind: "notice", text: `没能删除：${e}` }));
+  if (chat.id === chatId.value) newChat();
+  chats.value = await listChats();
 }
 
 function approve(calls: ApprovalRequest[]): Promise<boolean[]> {
@@ -170,21 +173,27 @@ async function send() {
   }
   prompt.value = "";
   busy.value = true;
-  await add({ kind: "user", text: task });
-  moved = 0;
-  const r = await runTask(undoNote + task, folders.value, history, approve, onEvent);
-  if (r.status === "done" || r.status === "truncated") {
-    history = r.messages;
-    undoNote = "";
+  if (!chatId.value) {
+    chatId.value = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    await save({ type: "meta", title: task.split("\n")[0].slice(0, 40), folder: chatFolder.value });
+    chats.value = await listChats();
   }
+  const text = undoNote + task;
+  undoNote = "";
+  let moved = 0;
+  const r = await runTask(text, folders.value, chatFolder.value.path, history, approve, (m) => {
+    void save({ type: "message", ...m });
+    moved += show(entries.value, m, folders.value);
+    void scrollDown();
+  });
+  history = repairHistory(r.messages);
   if (r.status !== "done") {
-    // An aborted turn can end mid tool call, which the API would reject next time, so it isn't kept.
-    const forgot = r.status === "truncated" ? "" : "这一轮它不会记住，可以重新说一遍。";
     if (r.error?.startsWith("401")) await editKey("这个 key 用不了，可能填错了或已失效。请在下面换一个。");
-    else await add({ kind: "notice", text: [STOPPED[r.status], r.error, forgot].filter(Boolean).join("\n") });
+    else await add({ kind: "notice", text: [STOPPED[r.status], r.error].filter(Boolean).join("\n") });
   }
   if (moved) await add({ kind: "undo", count: moved, done: false });
   busy.value = false;
+  chats.value = await listChats();
   await refreshFiles();
   (keyBox.value ?? promptBox.value)?.focus();
 }
@@ -219,13 +228,18 @@ async function saveKey() {
 onMounted(async () => {
   hasKey.value = await invoke<boolean>("has_key");
   await refreshFiles();
+  chats.value = await listChats();
 });
 </script>
 
 <template>
+  <div class="app">
+  <Sidebar v-if="sidebarOpen" :chats="chats" :folders="folders" :current="chatId" :busy="busy" @new="newChat" @open="openChat" @remove="removeChat" />
   <main>
     <header>
+      <button type="button" class="quiet icon-button" :aria-expanded="sidebarOpen" aria-label="历史对话" title="历史对话" @click="sidebarOpen = !sidebarOpen">☰</button>
       <h1>deskmate</h1>
+      <span v-if="chatFolder.path && chatFolder.path !== folders[0]?.path" class="muted">{{ chatFolder.name }}</span>
     </header>
 
     <section ref="log" class="log" aria-live="polite">
@@ -304,6 +318,7 @@ onMounted(async () => {
       </div>
     </footer>
   </main>
+  </div>
 </template>
 
 <style>
@@ -355,7 +370,9 @@ onMounted(async () => {
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--color-bg); color: var(--color-text); }
-main { height: 100vh; max-width: 760px; margin: 0 auto; padding: 14px 18px 8px; display: flex; flex-direction: column; gap: 10px; }
+.app { display: flex; height: 100vh; }
+header { display: flex; align-items: center; gap: 8px; }
+main { flex: 1; min-width: 0; height: 100vh; max-width: 760px; margin: 0 auto; padding: 14px 18px 8px; display: flex; flex-direction: column; gap: 10px; }
 h1 { font-size: 1.1rem; margin: 0; }
 pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.85rem/1.6 ui-monospace, monospace; max-height: 220px; overflow: auto; }
 .files { margin: 0 0 4px 12px; max-height: 110px; }
@@ -407,6 +424,7 @@ button.primary:hover { background: var(--color-primary-hover); }
 button.primary:active { background: var(--color-primary-pressed); }
 button.quiet { background: transparent; color: var(--color-text-secondary); }
 button.quiet:hover { background: var(--color-hover); color: var(--color-text); }
+button.icon-button { padding: 4px 10px; margin-left: -10px; }
 button.small { font-size: 0.87rem; padding: 4px 10px; }
 button.tiny { font-size: 0.8rem; padding: 2px 6px; flex: none; }
 button.summary { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

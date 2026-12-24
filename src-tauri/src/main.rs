@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod access;
+mod chats;
 mod fs_tools;
 
 use std::path::PathBuf;
@@ -180,6 +181,30 @@ fn remove_folder(app: AppHandle, shared: State<Shared>, path: PathBuf) -> Result
     save_folders(&app, &access)
 }
 
+fn chats_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("chats"))
+}
+
+#[tauri::command(async)]
+fn list_chats(app: AppHandle) -> Result<Vec<chats::ChatInfo>, String> {
+    Ok(chats::list(&chats_dir(&app)?))
+}
+
+#[tauri::command(async)]
+fn read_chat(app: AppHandle, id: String) -> Result<Vec<Value>, String> {
+    chats::read(&chats_dir(&app)?, &id)
+}
+
+#[tauri::command(async)]
+fn append_chat(app: AppHandle, id: String, record: Value) -> Result<(), String> {
+    chats::append(&chats_dir(&app)?, &id, &record)
+}
+
+#[tauri::command(async)]
+fn delete_chat(app: AppHandle, id: String) -> Result<(), String> {
+    chats::delete(&chats_dir(&app)?, &id)
+}
+
 #[tauri::command]
 fn has_key(state: State<ApiKey>) -> bool {
     state.0.lock().unwrap().is_some()
@@ -229,7 +254,8 @@ fn main() {
         .manage(ApiKey(Mutex::new(initial_key())))
         .invoke_handler(tauri::generate_handler![
             list_dir, read_file, write_file, move_file, undo_moves, delete_file, file_exists,
-            list_folders, add_folder, set_folder_writable, remove_folder, has_key, set_key, complete
+            list_folders, add_folder, set_folder_writable, remove_folder,
+            list_chats, read_chat, append_chat, delete_chat, has_key, set_key, complete
         ])
         .run(tauri::generate_context!())
         .expect("failed to start deskmate");

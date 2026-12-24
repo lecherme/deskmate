@@ -50,7 +50,11 @@ describe("runAgent", () => {
     const workspace = await ws();
     const first = await runAgent({ model: scripted([text("hi")]).model, tools: [], system: "s", task: "a", ctx: { workspace } });
     const { model, requests } = scripted([text("again")]);
-    await runAgent({ model, tools: [], system: "s", task: "b", history: first.messages, ctx: { workspace } });
+    const added: unknown[] = [];
+    const r = await runAgent({
+      model, tools: [], system: "s", task: "b", history: first.messages, ctx: { workspace }, onMessage: (m) => added.push(m),
+    });
+    expect(added).toEqual(r.messages.slice(2));
 
     expect(requests[0].messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
     expect(first.messages).toHaveLength(2);

@@ -1,0 +1,74 @@
+// Turns conversation messages into what the chat shows. Used both live and for saved
+// chats, so the screen always matches what the model remembers.
+import type { Message, TextBlock, ToolResultBlock, ToolUseBlock } from "../src/core/types.js";
+import type { Folder } from "./agent.js";
+
+export type State = "waiting" | "ok" | "failed" | "denied";
+type Step = { kind: "step"; id: string; name: string; label: string; state: State; detail: string };
+export type Undo = { kind: "undo"; count: number; done: boolean };
+export type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step | Undo;
+
+// Goes in front of the user's next message after an undo; not shown in the chat.
+export const UNDO_NOTE =
+  "[deskmate] The user undid the most recent moves you made; look at the folders again before relying on file locations.\n\n";
+
+const base = (p: string) => p.split("/").pop() || p;
+const dir = (p: string) => p.split("/").slice(0, -1).join("/");
+const place = (d: string) => (d && d !== "." ? `「${d}」` : "工作文件夹");
+
+// Full paths are long; show them from the shared folder's name on.
+export function short(p: string, folders: Folder[]): string {
+  const f = folders.find((f) => p === f.path || p.startsWith(`${f.path}/`));
+  if (!f) return p;
+  return f === folders[0] ? p.slice(f.path.length + 1) || "." : f.name + p.slice(f.path.length);
+}
+
+// Models sometimes leave out arguments, so nothing here may assume they are present.
+function moveText(from: string, to: string): string {
+  if (dir(from) === dir(to)) return `改名为 ${base(to)}`;
+  return `移到${place(dir(to))}` + (base(from) === base(to) ? "" : `，并改名为 ${base(to)}`);
+}
+
+function describe(name: string, input: any, folders: Folder[]): string {
+  const path = short(String(input?.path ?? "."), folders);
+  const from = short(String(input?.from), folders), to = short(String(input?.to), folders);
+  switch (name) {
+    case "list_dir": return path === "." ? "看看工作文件夹" : `看看文件夹 ${path}`;
+    case "read_file": return `读 ${path}`;
+    case "write_file": return `写 ${path}`;
+    case "move_file": return `${base(from)} ${moveText(from, to)}`;
+    case "delete_file": return `删除 ${path}`;
+    default: return name;
+  }
+}
+
+function detailOf(name: string, result: { content: string; is_error?: boolean }): string {
+  if (result.is_error) return JSON.parse(result.content).error.message;
+  return name === "list_dir" || name === "read_file" ? result.content : "";
+}
+
+// Adds one message to the entries and returns how many files it reports as moved.
+export function show(entries: Entry[], m: Message, folders: Folder[]): number {
+  if (typeof m.content === "string") {
+    if (m.role === "user") entries.push({ kind: "user", text: m.content.replace(UNDO_NOTE, "") });
+    return 0;
+  }
+  let moved = 0;
+  for (const b of m.content) {
+    if (b.type === "text" && m.role === "assistant") {
+      const text = (b as TextBlock).text.trim();
+      if (text) entries.push({ kind: "assistant", text });
+    } else if (b.type === "tool_use") {
+      const c = b as ToolUseBlock;
+      entries.push({ kind: "step", id: c.id, name: c.name, label: describe(c.name, c.input, folders), state: "waiting", detail: "" });
+    } else if (b.type === "tool_result") {
+      const result = b as ToolResultBlock;
+      const step = entries.findLast((e): e is Step => e.kind === "step" && e.id === result.tool_use_id);
+      if (!step) continue;
+      step.state = !result.is_error ? "ok" : result.content.includes('"code":"DENIED"') ? "denied" : "failed";
+      step.detail = step.state === "denied" ? "" : detailOf(step.name, result);
+      if (step.name === "move_file" && step.state === "ok") moved++;
+    }
+  }
+  return moved;
+}
