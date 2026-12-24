@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 use tauri::Manager;
@@ -46,10 +47,24 @@ fn list_dir(app: tauri::AppHandle, path: String) -> Result<String, String> {
     list_dir_in(&root, &path)
 }
 
-// The request is made here, not in the webview, so the UI never sees the key.
+// Held in memory only: gone when the app closes. Starts from MINIMAX_API_KEY if set.
+struct ApiKey(Mutex<Option<String>>);
+
 #[tauri::command]
-async fn ask_model(prompt: String) -> Result<String, String> {
-    let key = std::env::var("MINIMAX_API_KEY").map_err(|_| "MINIMAX_API_KEY is not set")?;
+fn has_key(state: tauri::State<ApiKey>) -> bool {
+    state.0.lock().unwrap().is_some()
+}
+
+#[tauri::command]
+fn set_key(state: tauri::State<ApiKey>, key: String) {
+    let key = key.trim();
+    *state.0.lock().unwrap() = (!key.is_empty()).then(|| key.to_string());
+}
+
+// The request is made here, not in the webview. The UI can set the key but not read it back.
+#[tauri::command]
+async fn ask_model(state: tauri::State<'_, ApiKey>, prompt: String) -> Result<String, String> {
+    let key = state.0.lock().unwrap().clone().ok_or("API key is not set")?;
     let res = reqwest::Client::new()
         .post("https://api.minimaxi.com/anthropic/v1/messages")
         .header("x-api-key", key)
@@ -73,7 +88,8 @@ async fn ask_model(prompt: String) -> Result<String, String> {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![list_dir, ask_model])
+        .manage(ApiKey(Mutex::new(std::env::var("MINIMAX_API_KEY").ok())))
+        .invoke_handler(tauri::generate_handler![list_dir, has_key, set_key, ask_model])
         .run(tauri::generate_context!())
         .expect("failed to start deskmate");
 }

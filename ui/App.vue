@@ -1,15 +1,27 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
-import { onMounted, ref } from "vue";
+import { nextTick, onMounted, ref } from "vue";
 
 const files = ref("");
 const prompt = ref("");
 const answer = ref("");
 const busy = ref(false);
+const keyInput = ref("");
+const hasKey = ref(true);
+const promptBox = ref<HTMLInputElement>();
 
 onMounted(async () => {
+  hasKey.value = await invoke<boolean>("has_key");
   files.value = await invoke<string>("list_dir", { path: "." }).catch((e) => `出错了：${e}`);
 });
+
+async function saveKey() {
+  await invoke("set_key", { key: keyInput.value });
+  keyInput.value = "";
+  hasKey.value = await invoke<boolean>("has_key");
+  await nextTick();
+  promptBox.value?.focus();
+}
 
 async function ask() {
   busy.value = true;
@@ -24,9 +36,17 @@ async function ask() {
     <h1>deskmate</h1>
     <h2>工作文件夹</h2>
     <pre>{{ files }}</pre>
-    <h2>问一句</h2>
+    <template v-if="!hasKey">
+      <h2>MiniMax API key</h2>
+      <form @submit.prevent="saveKey">
+        <input v-model="keyInput" type="password" autocomplete="off" placeholder="粘贴 key，按回车" />
+        <button :disabled="!keyInput.trim()">确定</button>
+      </form>
+      <p>只保存在内存里，关闭应用后需要重新输入。</p>
+    </template>
+    <h2>问一句 <button v-if="hasKey" type="button" @click="hasKey = false">更换 key</button></h2>
     <form @submit.prevent="ask">
-      <input v-model="prompt" autofocus placeholder="输入问题，按回车" />
+      <input ref="promptBox" v-model="prompt" :disabled="!hasKey" placeholder="输入问题，按回车" />
       <button :disabled="busy || !prompt">{{ busy ? "等待中…" : "发送" }}</button>
     </form>
     <pre v-if="answer">{{ answer }}</pre>
