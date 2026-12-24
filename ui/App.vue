@@ -8,6 +8,7 @@ import { runTask } from "./agent.js";
 import { foldersNote, UNDO_NOTE, type Folder } from "./notes.js";
 import { hasPastedKey, hideKeys, isKeyTalk } from "./key-talk.js";
 import { deleteChat, listChats, readChat, saveRecord, type ChatInfo, type ChatRecord } from "./chats.js";
+import Markdown from "./Markdown.vue";
 import Sidebar from "./Sidebar.vue";
 import { short, show, type Entry, type State, type Undo } from "./transcript.js";
 
@@ -291,6 +292,7 @@ onMounted(async () => {
           撤销这 {{ e.count }} 次移动
         </button>
         <div v-else-if="e.kind === 'user'" class="user-row"><div class="user">{{ e.text }}</div></div>
+        <Markdown v-else-if="e.kind === 'assistant'" :text="e.text" />
         <div v-else :class="e.kind">{{ e.text }}</div>
       </template>
 
@@ -419,7 +421,7 @@ summary { cursor: pointer; }
 
 .log { flex: 1; min-height: 0; overflow: auto; margin: 0 -18px; padding: 12px 18px 20px; display: flex; flex-direction: column; gap: 10px; }
 .log > * { flex-shrink: 0; margin: 0; }
-.user, .assistant, .notice { white-space: pre-wrap; overflow-wrap: anywhere; }
+.user, .notice { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* The latest question stays in view while its answer scrolls below it. */
 .user-row { position: sticky; top: -12px; z-index: 1; display: flex; justify-content: flex-end; padding: 8px 0; background: var(--color-bg); }
 .user { max-width: 85%; max-height: 25vh; overflow: auto; background: var(--color-hover); border-radius: 16px 16px 4px 16px; padding: 8px 14px; }
