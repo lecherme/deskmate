@@ -56,6 +56,15 @@ describe("read_file", () => {
     expect(await readFileTool.run({ path: "long.txt", offset: 990 }, ctx)).toMatch(/line 990[\s\S]*line 1000$/);
   });
 
+  it("limits long lines and hides dotfiles", async () => {
+    const { workspace, ctx } = await setup();
+    await writeFile(path.join(workspace, "one.txt"), "x".repeat(50_000));
+    expect(await readFileTool.run({ path: "one.txt" }, ctx)).toMatch(/x\n\[line 1 cut at 40000 characters\]$/);
+    await writeFile(path.join(workspace, ".env"), "KEY=1");
+    expect(await code(readFileTool.run({ path: ".env" }, ctx))).toBe("HIDDEN");
+    expect(await listDir.run({}, ctx)).not.toContain(".env");
+  });
+
   it("gives actionable errors for missing files and directories", async () => {
     const { ctx } = await setup();
     expect(await code(readFileTool.run({ path: "missing.txt" }, ctx))).toBe("NOT_FOUND");

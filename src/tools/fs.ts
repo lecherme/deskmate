@@ -1,7 +1,7 @@
 import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ToolError, type Tool } from "../core/tools.js";
-import { fsSpecs, MAX_LINES } from "./fs-specs.js";
+import { fsSpecs, MAX_CHARS, MAX_ENTRIES, MAX_FILE_BYTES, MAX_LINES } from "./fs-specs.js";
 
 // Resolve a model-supplied path and refuse anything outside the workspace,
 // including escapes through symlinks. M2 replaces this with a fuller policy layer.
@@ -28,6 +28,9 @@ export async function resolveInWorkspace(workspace: string, p: string): Promise<
   if (!inside(target) || !inside(existing)) {
     throw new ToolError("OUTSIDE_WORKSPACE", `${p} is outside the workspace`, "Use a path relative to the workspace root.");
   }
+  if ([target, existing].some((q) => path.relative(root, q).split(path.sep).some((part) => part.startsWith(".")))) {
+    throw new ToolError("HIDDEN", `Names starting with "." are never opened, whether or not they exist: ${p}`, "They often hold passwords. Tell the user you don't open them, and don't suggest a way around it.");
+  }
   return target;
 }
 
@@ -39,8 +42,10 @@ export const listDir: Tool = {
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => {
       throw new ToolError("NOT_FOUND", `No directory at ${input.path ?? "."}`, "Call list_dir on the parent first.");
     });
-    if (entries.length === 0) return "(empty)";
-    return entries.map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).sort().join("\n");
+    const names = entries.filter((e) => !e.name.startsWith(".")).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).sort();
+    if (names.length === 0) return "(empty)";
+    if (names.length <= MAX_ENTRIES) return names.join("\n");
+    return [...names.slice(0, MAX_ENTRIES), `[first ${MAX_ENTRIES} of ${names.length} entries]`].join("\n");
   },
 };
 
@@ -52,13 +57,22 @@ export const readFileTool: Tool = {
     const st = await stat(file).catch(() => null);
     if (!st) throw new ToolError("NOT_FOUND", `No file at ${input.path}`, "Check the name with list_dir.");
     if (st.isDirectory()) throw new ToolError("IS_DIRECTORY", `${input.path} is a directory`, "Use list_dir.");
+    if (st.size > MAX_FILE_BYTES) throw new ToolError("TOO_LARGE", `${input.path} is larger than 20 MB`, "Tell the user it is too large to read.");
     const lines = (await readFile(file, "utf8")).split("\n");
     const start = Math.max(1, input.offset ?? 1);
-    const end = Math.min(lines.length, start + MAX_LINES - 1);
-    const body = lines.slice(start - 1, end).join("\n");
-    return end < lines.length
-      ? `${body}\n[lines ${start}-${end} of ${lines.length}; call again with offset=${end + 1} for more]`
-      : body;
+    const body: string[] = [];
+    let size = 0;
+    for (const line of lines.slice(start - 1, start - 1 + MAX_LINES)) {
+      size += line.length + 1;
+      if (size > MAX_CHARS && body.length) break;
+      body.push(line);
+    }
+    const end = start - 1 + body.length;
+    let out = body.join("\n");
+    // Only a single very long line can still be over the limit here.
+    if (out.length > MAX_CHARS) out = `${out.slice(0, MAX_CHARS)}\n[line ${start} cut at ${MAX_CHARS} characters]`;
+    if (body.length && end < lines.length) out += `\n[lines ${start}-${end} of ${lines.length}; call again with offset=${end + 1} for more]`;
+    return out;
   },
 };
 

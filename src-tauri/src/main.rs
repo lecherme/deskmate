@@ -1,17 +1,29 @@
 // On Windows, don't open a console window next to the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access;
 mod fs_tools;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use access::{can_share, Access, Folder};
 use fs_tools::{Moved, ToolError, ToolResult};
+use serde::Serialize;
 use serde_json::Value;
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-struct Workspace(PathBuf);
+// What the agent may touch. Only the commands below change it, and granting anything
+// takes a click in a system dialog, so neither the model nor the webview can do it alone.
+struct Shared(Mutex<Access>);
+
+impl Shared {
+    fn get(&self) -> Access {
+        self.0.lock().unwrap().clone()
+    }
+}
 
 // Moves made since the app started, newest last.
 struct MoveLog(Mutex<Vec<Moved>>);
@@ -41,43 +53,131 @@ fn key_in(env_file: &str) -> Option<String> {
 
 // The tool commands take the same argument names as the specs in src/tools/fs-specs.ts.
 #[tauri::command(async)]
-fn list_dir(ws: State<Workspace>, path: Option<String>) -> ToolResult {
-    fs_tools::list_dir(&ws.0, path.as_deref().unwrap_or("."))
+fn list_dir(shared: State<Shared>, path: Option<String>) -> ToolResult {
+    fs_tools::list_dir(&shared.get(), path.as_deref().unwrap_or("."))
 }
 
 #[tauri::command(async)]
-fn read_file(ws: State<Workspace>, path: String, offset: Option<usize>) -> ToolResult {
-    fs_tools::read_file(&ws.0, &path, offset)
+fn read_file(shared: State<Shared>, path: String, offset: Option<usize>) -> ToolResult {
+    fs_tools::read_file(&shared.get(), &path, offset)
 }
 
 #[tauri::command(async)]
-fn write_file(ws: State<Workspace>, path: String, content: String) -> ToolResult {
-    fs_tools::write_file(&ws.0, &path, &content)
+fn write_file(shared: State<Shared>, path: String, content: String) -> ToolResult {
+    fs_tools::write_file(&shared.get(), &path, &content)
 }
 
 #[tauri::command(async)]
-fn move_file(ws: State<Workspace>, log: State<MoveLog>, from: String, to: String) -> ToolResult {
-    let moved = fs_tools::move_file(&ws.0, &from, &to)?;
+fn move_file(shared: State<Shared>, log: State<MoveLog>, from: String, to: String) -> ToolResult {
+    let moved = fs_tools::move_file(&shared.get(), &from, &to)?;
     log.0.lock().unwrap().push(moved);
     Ok(format!("Moved {from} -> {to}"))
 }
 
 // Undoes the last `count` moves. For the user's undo button; the model has no tool for it.
 #[tauri::command(async)]
-fn undo_moves(ws: State<Workspace>, log: State<MoveLog>, count: usize) -> Vec<String> {
+fn undo_moves(shared: State<Shared>, log: State<MoveLog>, count: usize) -> Vec<String> {
     let mut log = log.0.lock().unwrap();
     let start = log.len().saturating_sub(count);
-    fs_tools::undo_moves(&ws.0, log.split_off(start))
+    fs_tools::undo_moves(&shared.get(), log.split_off(start))
 }
 
 #[tauri::command(async)]
-fn delete_file(ws: State<Workspace>, path: String) -> ToolResult {
-    fs_tools::delete_file(&ws.0, &path)
+fn delete_file(shared: State<Shared>, path: String) -> ToolResult {
+    fs_tools::delete_file(&shared.get(), &path)
 }
 
 #[tauri::command(async)]
-fn file_exists(ws: State<Workspace>, path: String) -> Result<bool, ToolError> {
-    fs_tools::exists(&ws.0, &path)
+fn file_exists(shared: State<Shared>, path: String) -> Result<bool, ToolError> {
+    fs_tools::exists(&shared.get(), &path)
+}
+
+#[derive(Serialize)]
+struct FolderInfo {
+    path: PathBuf,
+    name: String,
+    writable: bool,
+}
+
+#[tauri::command]
+fn list_folders(shared: State<Shared>) -> Vec<FolderInfo> {
+    let folders = shared.get().folders.into_iter();
+    folders
+        .map(|f| FolderInfo {
+            name: f.path.file_name().unwrap_or(f.path.as_os_str()).to_string_lossy().into_owned(),
+            path: f.path,
+            writable: f.writable,
+        })
+        .collect()
+}
+
+fn folders_file(app: &AppHandle) -> tauri::Result<PathBuf> {
+    Ok(app.path().app_config_dir()?.join("folders.json"))
+}
+
+// Remembers the shared folders, without the workspace, for the next start.
+fn save_folders(app: &AppHandle, access: &Access) -> Result<(), String> {
+    let file = folders_file(app).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&access.folders[1..]).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(file.parent().unwrap()).and_then(|_| std::fs::write(file, json)).map_err(|e| e.to_string())
+}
+
+fn load_folders(app: &AppHandle, home: &std::path::Path) -> Vec<Folder> {
+    let text = folders_file(app).ok().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    let mut folders: Vec<Folder> = serde_json::from_str(&text).unwrap_or_default();
+    // A folder may have been deleted or replaced by a link since it was shared.
+    folders.retain(|f| f.path.canonicalize().is_ok_and(|p| p == f.path) && can_share(home, &f.path).is_ok());
+    folders
+}
+
+// Opens the system folder picker. New folders start read-only.
+#[tauri::command(async)]
+fn add_folder(app: AppHandle, window: tauri::WebviewWindow, shared: State<Shared>) -> Result<(), String> {
+    let picked = app.dialog().file().set_parent(&window).set_title("选择要给 deskmate 看的文件夹").blocking_pick_folder();
+    let Some(picked) = picked else { return Ok(()) };
+    let path = picked.into_path().map_err(|e| e.to_string())?.canonicalize().map_err(|e| e.to_string())?;
+    let mut access = shared.0.lock().unwrap();
+    can_share(&access.home, &path)?;
+    if access.folders.iter().all(|f| f.path != path) {
+        access.folders.push(Folder { path, writable: false });
+        save_folders(&app, &access)?;
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn set_folder_writable(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    shared: State<Shared>,
+    path: PathBuf,
+    writable: bool,
+) -> Result<(), String> {
+    if writable {
+        let text = format!("{}\n\n移动和新建文件会直接进行，删除和覆盖仍会先问你。", path.display());
+        let buttons = MessageDialogButtons::OkCancelCustom("允许修改".into(), "取消".into());
+        let ok = app.dialog().message(text).title("允许 deskmate 修改这个文件夹？").buttons(buttons).parent(&window).blocking_show();
+        if !ok {
+            return Ok(());
+        }
+    }
+    let mut access = shared.0.lock().unwrap();
+    if let Some(f) = access.folders.iter_mut().skip(1).find(|f| f.path == path) {
+        f.writable = writable;
+        save_folders(&app, &access)?;
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn remove_folder(app: AppHandle, shared: State<Shared>, path: PathBuf) -> Result<(), String> {
+    let mut access = shared.0.lock().unwrap();
+    let mut index = 0;
+    access.folders.retain(|f| {
+        index += 1;
+        index == 1 || f.path != path
+    });
+    save_folders(&app, &access)
 }
 
 #[tauri::command]
@@ -115,16 +215,21 @@ async fn complete(state: State<'_, ApiKey>, body: Value) -> Result<Value, String
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let root = app.path().home_dir()?.join(".deskmate").join("workspace");
-            std::fs::create_dir_all(&root)?;
-            app.manage(Workspace(root));
+            let home = app.path().home_dir()?.canonicalize()?;
+            let workspace = home.join(".deskmate").join("workspace");
+            std::fs::create_dir_all(&workspace)?;
+            let mut folders = vec![Folder { path: workspace.canonicalize()?, writable: true }];
+            folders.extend(load_folders(app.handle(), &home));
+            app.manage(Shared(Mutex::new(Access { home, folders })));
             Ok(())
         })
         .manage(MoveLog(Mutex::new(Vec::new())))
         .manage(ApiKey(Mutex::new(initial_key())))
         .invoke_handler(tauri::generate_handler![
-            list_dir, read_file, write_file, move_file, undo_moves, delete_file, file_exists, has_key, set_key, complete
+            list_dir, read_file, write_file, move_file, undo_moves, delete_file, file_exists,
+            list_folders, add_folder, set_folder_writable, remove_folder, has_key, set_key, complete
         ])
         .run(tauri::generate_context!())
         .expect("failed to start deskmate");

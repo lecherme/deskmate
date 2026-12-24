@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { computed, nextTick, onMounted, ref } from "vue";
 import type { AgentEvent, ApprovalRequest, RunStatus } from "../src/core/loop.js";
 import type { Message, TextBlock, ToolUseBlock } from "../src/core/types.js";
-import { runTask } from "./agent.js";
+import { runTask, type Folder } from "./agent.js";
 import { hasPastedKey, hideKeys, isKeyTalk } from "./key-talk.js";
 
 type State = "waiting" | "ok" | "failed" | "denied";
@@ -13,6 +13,7 @@ type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step | Un
 type Ask = { id: string; verb: string; file: string; what: string; content?: string; checked: boolean };
 
 const files = ref("");
+const folders = ref<Folder[]>([]);
 const entries = ref<Entry[]>([]);
 const asks = ref<Ask[]>([]);
 let answer: (ok: boolean) => void = () => {};
@@ -45,7 +46,14 @@ const STOPPED: Record<Exclude<RunStatus, "done">, string> = {
 
 const base = (p: string) => p.split("/").pop() || p;
 const dir = (p: string) => p.split("/").slice(0, -1).join("/");
-const place = (d: string) => (d && d !== "." ? `「${d}」` : "最外层");
+const place = (d: string) => (d && d !== "." ? `「${d}」` : "工作文件夹");
+
+// Full paths are long; show them from the shared folder's name on.
+function short(p: string): string {
+  const f = folders.value.find((f) => p === f.path || p.startsWith(`${f.path}/`));
+  if (!f) return p;
+  return f === folders.value[0] ? p.slice(f.path.length + 1) || "." : f.name + p.slice(f.path.length);
+}
 
 // Models sometimes leave out arguments, so nothing here may assume they are present.
 function moveText(from: string, to: string): string {
@@ -54,12 +62,13 @@ function moveText(from: string, to: string): string {
 }
 
 function describe(name: string, input: any): string {
-  const path = String(input?.path ?? ".");
+  const path = short(String(input?.path ?? "."));
+  const from = short(String(input?.from)), to = short(String(input?.to));
   switch (name) {
     case "list_dir": return path === "." ? "看看工作文件夹" : `看看文件夹 ${path}`;
     case "read_file": return `读 ${path}`;
     case "write_file": return `写 ${path}`;
-    case "move_file": return `${base(String(input?.from))} ${moveText(String(input?.from), String(input?.to))}`;
+    case "move_file": return `${base(from)} ${moveText(from, to)}`;
     case "delete_file": return `删除 ${path}`;
     default: return name;
   }
@@ -67,7 +76,7 @@ function describe(name: string, input: any): string {
 
 function toAsk({ id, name, input }: ApprovalRequest): Ask {
   const i = input as any;
-  const common = { id, checked: true, file: String(i?.path) };
+  const common = { id, checked: true, file: short(String(i?.path)) };
   if (name === "write_file") return { ...common, verb: "替换", what: "换成新内容，原内容会丢失", content: String(i?.content) };
   return { ...common, verb: "删除", what: "永久删除，无法恢复" };
 }
@@ -91,7 +100,13 @@ function detailOf(name: string, result: { content: string; is_error?: boolean })
 }
 
 async function refreshFiles() {
+  folders.value = await invoke<Folder[]>("list_folders");
   files.value = await invoke<string>("list_dir", { path: "." }).catch((e) => `出错了：${e.message ?? e}`);
+}
+
+async function changeFolders(cmd: string, args?: Record<string, unknown>) {
+  await invoke(cmd, args).catch((e) => add({ kind: "notice", text: String(e) }));
+  await refreshFiles();
 }
 
 async function add(entry: Entry) {
@@ -155,7 +170,7 @@ async function send() {
   busy.value = true;
   await add({ kind: "user", text: task });
   moved = 0;
-  const r = await runTask(undoNote + task, history, approve, onEvent);
+  const r = await runTask(undoNote + task, folders.value, history, approve, onEvent);
   if (r.status === "done" || r.status === "truncated") {
     history = r.messages;
     undoNote = "";
@@ -211,10 +226,20 @@ onMounted(async () => {
       <h1>deskmate</h1>
     </header>
 
-    <details open>
-      <summary class="muted">工作文件夹 ~/.deskmate/workspace</summary>
-      <pre class="files">{{ files }}</pre>
-    </details>
+    <section class="folders" aria-label="能访问的文件夹">
+      <details open>
+        <summary>工作文件夹 <span class="muted">~/.deskmate/workspace</span></summary>
+        <pre class="files">{{ files }}</pre>
+      </details>
+      <div v-for="f in folders.slice(1)" :key="f.path" class="folder">
+        <span class="folder-name" :title="f.path">{{ f.name }} <span class="muted">{{ f.writable ? "可修改" : "只读" }}</span></span>
+        <button type="button" class="quiet small" :disabled="busy" @click="changeFolders('set_folder_writable', { path: f.path, writable: !f.writable })">
+          {{ f.writable ? "改回只读" : "允许修改" }}
+        </button>
+        <button type="button" class="quiet small" :disabled="busy" :aria-label="`移除 ${f.name}`" @click="changeFolders('remove_folder', { path: f.path })">移除</button>
+      </div>
+      <button type="button" class="quiet small add" :disabled="busy" title="deskmate 读到的内容会发给 MiniMax 处理" @click="changeFolders('add_folder')">＋ 添加文件夹</button>
+    </section>
 
     <section ref="log" class="log" aria-live="polite">
       <p v-if="!entries.length" class="muted">
@@ -326,6 +351,9 @@ main { height: 100vh; max-width: 760px; margin: 0 auto; padding: 14px 18px 18px;
 h1 { font-size: 1.1rem; margin: 0; }
 pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.85rem/1.6 ui-monospace, monospace; max-height: 220px; overflow: auto; }
 .files { max-height: 110px; }
+.folders { max-height: 34vh; overflow: auto; flex: none; }
+.folder { display: flex; align-items: center; gap: 2px; }
+.folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 summary { cursor: pointer; }
 .muted { color: var(--color-text-secondary); }
 
@@ -368,6 +396,8 @@ button.primary:hover { background: var(--color-primary-hover); }
 button.primary:active { background: var(--color-primary-pressed); }
 button.quiet { background: transparent; color: var(--color-text-secondary); }
 button.quiet:hover { background: var(--color-hover); color: var(--color-text); }
+button.small { font-size: 0.87rem; padding: 4px 10px; }
+button.add { margin-left: -10px; }
 button.undo { align-self: flex-start; background: var(--color-surface); color: var(--color-primary); }
 button.undo:hover { background: var(--color-hover); }
 button:disabled { opacity: 0.5; cursor: default; pointer-events: none; }
