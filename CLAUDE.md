@@ -12,11 +12,13 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 - `npm test`: vitest, with a scripted fake model and no network.
 - `npm run typecheck`
 - `npm run tauri dev` runs the desktop app; `npm run tauri build` packages it. `cargo test` in `src-tauri/` runs the Rust tests.
+- Pushing to `main` builds a macOS arm64 dmg on GitHub Actions (artifact on the run page). It is ad-hoc signed, so macOS blocks the first open.
 - `npm run agent -- --provider minimax --model MiniMax-M3 "<task>"` runs a live task. Optional: `--workspace <dir>`, `--mode plan|craft` (default craft), `--yes` (approve every move/delete/overwrite without asking).
 
 ## Keys
 - Keys come from env vars (`MINIMAX_API_KEY`, `KIMI_API_KEY`, `GLM_API_KEY`, `DEEPSEEK_API_KEY`). Never commit them, never paste them in chat, and never place them inside an agent workspace.
 - Before wiring a new key into the app, ask whether it is pay-as-you-go or a Coding Plan. Coding Plans may forbid use outside coding tools.
+- The desktop app takes the key in its window and holds it in memory only (or reads `MINIMAX_API_KEY` at launch).
 - Verified base URLs: MiniMax (`api.minimaxi.com/anthropic`) and DeepSeek (official docs). Kimi and GLM are unverified until a live call succeeds.
 
 ## Milestones
