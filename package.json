@@ -5,16 +5,25 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
-    "agent": "tsx src/cli.ts"
+    "typecheck": "tsc --noEmit && vue-tsc -p ui",
+    "agent": "tsx src/cli.ts",
+    "dev": "vite",
+    "build": "vite build",
+    "tauri": "tauri"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.71.0"
+    "@anthropic-ai/sdk": "^0.71.0",
+    "@tauri-apps/api": "^2.13.0",
+    "vue": "^3.5.48"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^20.19.43",
+    "@vitejs/plugin-vue": "^6.1.2",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3",
-    "vitest": "^3.2.4"
+    "vite": "^7.3.8",
+    "vitest": "^3.2.4",
+    "vue-tsc": "^3.4.4"
   }
 }

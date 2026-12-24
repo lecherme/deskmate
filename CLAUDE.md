@@ -11,6 +11,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 ## Commands
 - `npm test`: vitest, with a scripted fake model and no network.
 - `npm run typecheck`
+- `npm run tauri dev` runs the desktop app; `npm run tauri build` packages it. `cargo test` in `src-tauri/` runs the Rust tests.
 - `npm run agent -- --provider minimax --model MiniMax-M3 "<task>"` runs a live task. Optional: `--workspace <dir>`, `--mode plan|craft` (default craft), `--yes` (approve every move/delete/overwrite without asking).
 
 ## Keys
