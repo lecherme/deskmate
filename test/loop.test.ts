@@ -2,7 +2,7 @@ import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { runAgent } from "../src/core/loop.js";
+import { PLAN_NOTE, runAgent } from "../src/core/loop.js";
 import { ToolError, type Tool } from "../src/core/tools.js";
 import type { ContentBlock, ModelClient, ModelRequest, ModelResponse } from "../src/core/types.js";
 import { fsTools } from "../src/tools/fs.js";
@@ -199,13 +199,14 @@ describe("approval for destructive tools", () => {
 });
 
 describe("plan mode", () => {
-  it("offers only read tools and says so in the system prompt", async () => {
+  it("says so in the task and leaves the prompt and tools alone, so the cached prefix stays valid", async () => {
     const workspace = await ws();
     const { model, requests } = scripted([text("plan: ...")]);
     await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, mode: "plan" });
 
-    expect(requests[0].tools.map((t) => t.name)).toEqual(["list_dir", "read_file"]);
-    expect(requests[0].system).toContain("Plan mode");
+    expect(requests[0].tools).toHaveLength(fsTools.length);
+    expect(requests[0].system).toBe("s");
+    expect(requests[0].messages[0].content).toBe(`${PLAN_NOTE}x`);
   });
 
   it("refuses a write even if the model calls it anyway", async () => {

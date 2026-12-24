@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { computed, nextTick, onMounted, ref } from "vue";
-import type { ApprovalRequest, RunStatus } from "../src/core/loop.js";
+import type { ApprovalRequest, Mode, RunStatus } from "../src/core/loop.js";
 import { repairHistory } from "../src/core/history.js";
 import type { Message } from "../src/core/types.js";
 import { runTask } from "./agent.js";
-import { foldersNote, UNDO_NOTE, type Folder } from "./notes.js";
+import { foldersNote, GO_NOTE, UNDO_NOTE, type Folder } from "./notes.js";
 import { hasPastedKey, hideKeys, isKeyTalk } from "./key-talk.js";
 import { deleteChat, listChats, readChat, saveRecord, type ChatInfo, type ChatRecord } from "./chats.js";
 import Markdown from "./Markdown.vue";
@@ -34,6 +34,8 @@ let promptFolders: Folder[] = []; // what this chat's system prompt says; fixed 
 let knownFolders: Folder[] = []; // what the model was last told
 let stopper: AbortController | undefined;
 const stopping = ref(false);
+const planFirst = ref(false); // the 先出计划 switch
+const planReady = ref(false); // the last answer is a plan the user can start
 let undoNote = ""; // UNDO_NOTE after an undo, until the next message carries it
 const chats = ref<ChatInfo[]>([]);
 const chatId = ref(""); // empty until the first message creates the file
@@ -48,6 +50,7 @@ const STATE: Record<State, { icon: string; text: string }> = {
   failed: { icon: "!", text: "没成功" },
   denied: { icon: "–", text: "按你的意思跳过了" },
   stopped: { icon: "–", text: "停止了，没有做" },
+  planned: { icon: "–", text: "先不做，只写进计划" },
 };
 const STOPPED: Record<Exclude<RunStatus, "done" | "stopped">, string> = {
   max_steps: "步数用完了，任务可能没做完。",
@@ -124,6 +127,7 @@ function newChat(folder = folders.value[0]) {
   entries.value = [];
   history = [];
   undoNote = "";
+  planFirst.value = planReady.value = false;
   if (window.innerWidth < 760) sidebarOpen.value = false;
   promptBox.value?.focus();
 }
@@ -183,14 +187,24 @@ async function send() {
     return editKey("好，在下面粘贴新的 key 就行。");
   }
   prompt.value = "";
+  await run(task, planFirst.value ? "plan" : "craft");
+}
+
+async function startPlan() {
+  planFirst.value = false;
+  await run("就按这个计划做。", "craft", GO_NOTE);
+}
+
+async function run(task: string, mode: Mode, note = "") {
   busy.value = true;
+  planReady.value = false;
   if (!chatId.value) {
     chatId.value = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     promptFolders = knownFolders = folders.value;
     await save({ type: "meta", title: task.split("\n")[0].slice(0, 40), folder: chatFolder.value, folders: folders.value });
     chats.value = await listChats();
   }
-  let text = undoNote + task;
+  let text = undoNote + note + task;
   undoNote = "";
   if (JSON.stringify(knownFolders) !== JSON.stringify(folders.value)) {
     knownFolders = folders.value;
@@ -205,6 +219,7 @@ async function send() {
     promptFolders,
     about: chatFolder.value.path,
     approve,
+    mode,
     signal: stopper.signal,
     onMessage(m) {
       void save({ type: "message", ...m });
@@ -220,6 +235,8 @@ async function send() {
     else await add({ kind: "notice", text: [STOPPED[r.status], r.error].filter(Boolean).join("\n") });
   }
   if (moved) await add({ kind: "undo", count: moved, done: false });
+  planReady.value = mode === "plan" && r.status === "done";
+  if (planReady.value) await scrollDown();
   busy.value = false;
   chats.value = await listChats();
   await refreshFiles();
@@ -299,6 +316,11 @@ onMounted(async () => {
         <div v-else :class="e.kind">{{ e.text }}</div>
       </template>
 
+      <div v-if="planReady" class="actions">
+        <button type="button" class="primary" @click="startPlan">按计划做</button>
+        <span class="muted hint">想调整的话，直接在下面说</span>
+      </div>
+
       <Transition name="rise">
         <div v-if="asks.length" class="ask" role="group" aria-labelledby="ask-title">
           <p id="ask-title" class="ask-title">我打算这样做，可以吗？</p>
@@ -333,6 +355,9 @@ onMounted(async () => {
     </form>
     <form v-else @submit.prevent="send">
       <input ref="promptBox" v-model="prompt" placeholder="要我做什么？按回车发送" />
+      <button type="button" class="quiet toggle" :aria-pressed="planFirst" :disabled="busy" title="只看文件，先给你一份计划，你同意后才动手" @click="planFirst = !planFirst">
+        {{ planFirst ? "✓ " : "" }}先出计划
+      </button>
       <button v-if="busy" type="button" class="stop" :disabled="stopping" @click="stop">{{ stopping ? "停止中…" : "停止" }}</button>
       <button v-else class="primary" :disabled="!prompt.trim()">发送</button>
     </form>
@@ -449,7 +474,9 @@ summary { cursor: pointer; }
 .ask li details { margin: 0 8px 8px 37px; font-size: 0.87rem; }
 label:has(input:not(:checked)) .ask-text { opacity: 0.55; }
 label:has(input:not(:checked)) .file { text-decoration: line-through; }
-.actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 12px; }
+
+.hint { font-size: 0.87rem; padding-left: 6px; }
 
 .rise-enter-active { transition: opacity 0.22s ease-out, transform 0.22s ease-out; }
 .rise-enter-from { opacity: 0; transform: translateY(10px); }
@@ -465,6 +492,8 @@ button.stop { background: var(--color-hover); color: var(--color-text); }
 button.stop:hover { background: var(--color-border); }
 button.quiet { background: transparent; color: var(--color-text-secondary); }
 button.quiet:hover { background: var(--color-hover); color: var(--color-text); }
+button.toggle { flex: none; }
+button.toggle[aria-pressed="true"] { background: var(--color-hover); color: var(--color-primary); }
 button.icon-button { padding: 4px 10px; margin-left: -10px; }
 button.small { font-size: 0.87rem; padding: 4px 10px; }
 button.tiny { font-size: 0.8rem; padding: 2px 6px; flex: none; }

@@ -58,8 +58,6 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
   const { model, ctx, onEvent, signal } = opts;
   const maxSteps = opts.maxSteps ?? 30;
   const plan = opts.mode === "plan";
-  const tools = plan ? opts.tools.filter((t) => t.kind === "read") : opts.tools;
-  const system = plan ? `${opts.system}\n\n${PLAN_NOTE}` : opts.system;
   const byName = new Map(opts.tools.map((t) => [t.spec.name, t]));
   const guard = new LoopGuard();
   const messages: Message[] = [...(opts.history ?? [])];
@@ -67,7 +65,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
     messages.push(m);
     opts.onMessage?.(m);
   };
-  push({ role: "user", content: opts.task });
+  push({ role: "user", content: plan ? PLAN_NOTE + opts.task : opts.task });
   const usage: Usage = { input: 0, output: 0 };
   let text = "";
 
@@ -76,9 +74,9 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
     let res;
     try {
       res = await model.complete({
-        system,
+        system: opts.system,
         messages,
-        tools: tools.map((t) => t.spec),
+        tools: opts.tools.map((t) => t.spec),
         maxTokens: opts.maxTokens ?? 8192,
       });
     } catch (e) {
@@ -125,8 +123,10 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
   return { status: "max_steps", text, messages, steps: maxSteps, usage };
 }
 
-const PLAN_NOTE =
-  "You are in Plan mode: you can look at files but not change them. Investigate, then reply with a concrete step-by-step plan for the user to approve.";
+// Goes in front of the task. The system prompt and the tool list stay the same in both modes,
+// so switching doesn't lose the cached prefix; runTool is what blocks changes.
+export const PLAN_NOTE =
+  "[deskmate] Plan mode, for this message only: you can look at files, but every tool that changes them is blocked, so don't call those. Look at what you need, then reply with a short, concrete plan in plain language: which files change and how, and which get deleted or overwritten. The user has a button to start it, so don't ask for permission. If the message is only a question, just answer it.\n\n";
 
 async function needsApproval(tool: Tool, call: ToolUseBlock, ctx: ToolContext): Promise<boolean> {
   return tool.kind === "destructive" || !!(await tool.needsApproval?.(call.input, ctx));

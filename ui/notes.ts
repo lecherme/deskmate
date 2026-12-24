@@ -12,6 +12,8 @@ export const folderList = ([workspace, ...shared]: Folder[]) =>
 export const UNDO_NOTE =
   "[deskmate] The user undid the most recent moves you made; look at the folders again before relying on file locations.\n\n";
 
+export const GO_NOTE = "[deskmate] The user accepted your plan. Plan mode is off, so carry the plan out now.\n\n";
+
 export const foldersNote = (folders: Folder[]) =>
   `[deskmate] The user changed which folders you can see. This list replaces every earlier one:\n${folderList(folders)}\n\n`;
 

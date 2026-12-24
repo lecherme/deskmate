@@ -1,6 +1,6 @@
 // Connects the shared agent loop to the Rust side: tools and model calls go through invoke().
 import { invoke } from "@tauri-apps/api/core";
-import { runAgent, type Approver } from "../src/core/loop.js";
+import { runAgent, type Approver, type Mode } from "../src/core/loop.js";
 import { ToolError, type Tool, type ToolKind } from "../src/core/tools.js";
 import type { ContentBlock, Message, ModelClient, ToolSpec } from "../src/core/types.js";
 import { fsSpecs } from "../src/tools/fs-specs.js";
@@ -65,6 +65,7 @@ type RunOptions = {
   // The folder the user started this chat in.
   about: string;
   approve: Approver;
+  mode: Mode;
   onMessage: (m: Message) => void;
   signal: AbortSignal;
 };

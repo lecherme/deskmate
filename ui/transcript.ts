@@ -3,7 +3,7 @@
 import type { Message, TextBlock, ToolResultBlock, ToolUseBlock } from "../src/core/types.js";
 import { stripNotes, type Folder } from "./notes.js";
 
-export type State = "waiting" | "ok" | "failed" | "denied" | "stopped";
+export type State = "waiting" | "ok" | "failed" | "denied" | "stopped" | "planned";
 type Step = { kind: "step"; id: string; name: string; label: string; state: State; detail: string };
 export type Undo = { kind: "undo"; count: number; done: boolean };
 export type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step | Undo;
@@ -62,8 +62,8 @@ export function show(entries: Entry[], m: Message, folders: Folder[]): number {
       const step = entries.findLast((e): e is Step => e.kind === "step" && e.id === result.tool_use_id);
       if (!step) continue;
       const code = result.is_error ? JSON.parse(result.content).error.code : "";
-      step.state = !code ? "ok" : code === "DENIED" ? "denied" : code === "STOPPED" ? "stopped" : "failed";
-      step.detail = step.state === "denied" || step.state === "stopped" ? "" : detailOf(step.name, result);
+      step.state = !code ? "ok" : code === "DENIED" ? "denied" : code === "STOPPED" ? "stopped" : code === "PLAN_MODE" ? "planned" : "failed";
+      step.detail = step.state === "ok" || step.state === "failed" ? detailOf(step.name, result) : "";
       if (step.name === "move_file" && step.state === "ok") moved++;
     }
   }
