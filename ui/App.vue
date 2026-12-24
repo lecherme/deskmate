@@ -4,7 +4,7 @@ import { computed, nextTick, onMounted, ref } from "vue";
 import type { AgentEvent, ApprovalRequest, RunStatus } from "../src/core/loop.js";
 import type { Message, TextBlock, ToolUseBlock } from "../src/core/types.js";
 import { runTask } from "./agent.js";
-import { isKeyTalk } from "./key-talk.js";
+import { hasPastedKey, hideKeys, isKeyTalk } from "./key-talk.js";
 
 type State = "waiting" | "ok" | "failed" | "denied";
 type Step = { kind: "step"; id: string; name: string; label: string; state: State; detail: string };
@@ -24,6 +24,8 @@ const keyBox = ref<HTMLInputElement>();
 const promptBox = ref<HTMLInputElement>();
 const log = ref<HTMLElement>();
 let history: Message[] = [];
+// A message the user cancelled the key form for: it was meant as an ordinary one.
+let notKeyTalk = "";
 
 const STATE: Record<State, { icon: string; text: string }> = {
   waiting: { icon: "·", text: "" },
@@ -134,7 +136,10 @@ function approve(calls: ApprovalRequest[]): Promise<boolean[]> {
 async function send() {
   const task = prompt.value.trim();
   if (!task || busy.value) return;
-  if (isKeyTalk(task)) return editKey("好，在下面粘贴新的 key 就行。");
+  if (hasPastedKey(task) || (isKeyTalk(task) && task !== notKeyTalk)) {
+    await add({ kind: "user", text: hideKeys(task) });
+    return editKey("好，在下面粘贴新的 key 就行。");
+  }
   prompt.value = "";
   busy.value = true;
   await add({ kind: "user", text: task });
@@ -158,6 +163,11 @@ async function editKey(why: string) {
   editingKey.value = true;
   await add({ kind: "assistant", text: why });
   keyBox.value?.focus();
+}
+
+function cancelKey() {
+  notKeyTalk = prompt.value.trim();
+  return closeKey();
 }
 
 async function closeKey() {
@@ -237,7 +247,7 @@ onMounted(async () => {
     <form v-if="!hasKey || editingKey" @submit.prevent="saveKey">
       <input ref="keyBox" v-model="keyInput" type="password" autocomplete="off" placeholder="粘贴 MiniMax key，按回车（关闭应用后需要重新输入）" />
       <button class="primary" :disabled="!keyInput.trim()">确定</button>
-      <button v-if="hasKey" type="button" class="quiet" @click="closeKey">取消</button>
+      <button v-if="hasKey" type="button" class="quiet" @click="cancelKey">取消</button>
     </form>
     <form v-else @submit.prevent="send">
       <input ref="promptBox" v-model="prompt" placeholder="要我做什么？按回车发送" />
