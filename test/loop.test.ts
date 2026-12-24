@@ -156,20 +156,20 @@ describe("approval for destructive tools", () => {
     await writeFile(path.join(workspace, "b.txt"), "B");
     let asked = 0;
     const { model } = scripted(
-      [call("m", "move_file", { from: "b.txt", to: "docs/b.txt" }), call("l", "list_dir", {}), call("d", "delete_file", { path: "notes.txt" })],
+      [call("b", "delete_file", { path: "b.txt" }), call("l", "list_dir", {}), call("d", "delete_file", { path: "notes.txt" })],
       [text("ok")],
     );
     await runAgent({
       model, tools: fsTools, system: "s", task: "x", ctx: { workspace },
-      approve: async (cs) => (asked++, cs.map((c) => c.id === "m")),
+      approve: async (cs) => (asked++, cs.map((c) => c.id === "b")),
     });
 
     expect(asked).toBe(1);
-    await access(path.join(workspace, "docs/b.txt"));
+    await expect(access(path.join(workspace, "b.txt"))).rejects.toThrow();
     await access(path.join(workspace, "notes.txt"));
   });
 
-  it("asks again when an earlier call in the turn creates the file being overwritten", async () => {
+  it("moves without asking, but asks when a write would overwrite the moved file", async () => {
     const workspace = await ws();
     const asked: string[][] = [];
     const { model } = scripted(
@@ -178,10 +178,10 @@ describe("approval for destructive tools", () => {
     );
     await runAgent({
       model, tools: fsTools, system: "s", task: "x", ctx: { workspace },
-      approve: async (cs) => (asked.push(cs.map((c) => c.id)), cs.map((c) => c.id === "m")),
+      approve: async (cs) => (asked.push(cs.map((c) => c.id)), cs.map(() => false)),
     });
 
-    expect(asked).toEqual([["m"], ["w"]]);
+    expect(asked).toEqual([["w"]]);
     expect(await readFile(path.join(workspace, "new.txt"), "utf8")).toBe("hello");
   });
 

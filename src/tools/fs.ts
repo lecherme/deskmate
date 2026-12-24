@@ -78,7 +78,7 @@ export const writeFileTool: Tool = {
 };
 
 export const moveFile: Tool = {
-  kind: "destructive",
+  kind: "write", // never overwrites, so it can always be moved back
   spec: fsSpecs.move_file,
   async run(input: { from: string; to: string }, ctx) {
     const src = await resolveInWorkspace(ctx.workspace, input.from);

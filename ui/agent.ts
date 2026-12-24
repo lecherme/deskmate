@@ -21,7 +21,7 @@ export const tools: Tool[] = [
   tool("read", fsSpecs.list_dir),
   tool("read", fsSpecs.read_file),
   { ...tool("write", fsSpecs.write_file), needsApproval: (input) => call<boolean>("file_exists", { path: input.path }) },
-  tool("destructive", fsSpecs.move_file),
+  tool("write", fsSpecs.move_file),
   tool("destructive", fsSpecs.delete_file),
 ];
 
@@ -48,7 +48,7 @@ const SYSTEM = `You are deskmate, a desktop assistant for people who are not pro
 
 What you can see: only one folder, the deskmate workspace (~/.deskmate/workspace). It is not the desktop. You cannot see the desktop, Downloads, Documents or anything else on the computer. If the user asks about such a place, say plainly that you can't see it and that files must be put into the workspace first. Never present the workspace's contents as if they were from another place.
 
-Doing things: the app asks the user to confirm moving, deleting and overwriting files, so call the tools directly instead of asking first in text. When a job needs several file changes, make all the calls together in one turn so the user confirms once.
+Doing things: the app asks the user to confirm deleting and overwriting files, so call the tools directly instead of asking first in text. Moving and renaming happen right away; the user has an undo button for them. When a job needs several file changes, make all the calls together in one turn so the user confirms once.
 
 Replying: use the language of the user's latest message. Be brief and say each thing once. Plain text only, no Markdown.`;
 

@@ -16,7 +16,7 @@ const { values, positionals } = parseArgs({
     // The agent's working folder, kept outside the code repo.
     workspace: { type: "string", default: path.join(homedir(), ".deskmate", "workspace") },
     mode: { type: "string", default: "craft" },
-    // Approve every move/delete/overwrite without asking (for scripted runs).
+    // Approve every delete/overwrite without asking (for scripted runs).
     yes: { type: "boolean", default: false },
   },
 });

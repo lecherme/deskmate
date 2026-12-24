@@ -8,8 +8,9 @@ import { hasPastedKey, hideKeys, isKeyTalk } from "./key-talk.js";
 
 type State = "waiting" | "ok" | "failed" | "denied";
 type Step = { kind: "step"; id: string; name: string; label: string; state: State; detail: string };
-type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step;
-type Ask = { id: string; verb: string; file: string; what: string; danger: boolean; content?: string; checked: boolean };
+type Undo = { kind: "undo"; count: number; done: boolean };
+type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step | Undo;
+type Ask = { id: string; verb: string; file: string; what: string; content?: string; checked: boolean };
 
 const files = ref("");
 const entries = ref<Entry[]>([]);
@@ -24,6 +25,8 @@ const keyBox = ref<HTMLInputElement>();
 const promptBox = ref<HTMLInputElement>();
 const log = ref<HTMLElement>();
 let history: Message[] = [];
+let moved = 0; // successful moves in the current turn
+let undoNote = ""; // tells the model about an undo with the next message
 // A message the user cancelled the key form for: it was meant as an ordinary one.
 let notKeyTalk = "";
 
@@ -64,23 +67,20 @@ function describe(name: string, input: any): string {
 
 function toAsk({ id, name, input }: ApprovalRequest): Ask {
   const i = input as any;
-  const common = { id, checked: true };
-  if (name === "move_file") {
-    const from = String(i?.from), to = String(i?.to);
-    return { ...common, verb: dir(from) === dir(to) ? "改名" : "移动", file: from, what: moveText(from, to), danger: false };
-  }
-  if (name === "write_file") {
-    return { ...common, verb: "替换", file: String(i?.path), what: "换成新内容，原内容会丢失", danger: true, content: String(i?.content) };
-  }
-  return { ...common, verb: "删除", file: String(i?.path), what: "永久删除，无法恢复", danger: true };
+  const common = { id, checked: true, file: String(i?.path) };
+  if (name === "write_file") return { ...common, verb: "替换", what: "换成新内容，原内容会丢失", content: String(i?.content) };
+  return { ...common, verb: "删除", what: "永久删除，无法恢复" };
 }
 
-// "移动 3 个、删除 1 个", from the rows still ticked.
+// "替换 1 个、删除 2 个", from the rows still ticked.
 const chosen = computed(() => {
   const counts = new Map<string, number>();
   for (const a of asks.value) if (a.checked) counts.set(a.verb, (counts.get(a.verb) ?? 0) + 1);
   return [...counts].map(([verb, n]) => `${verb} ${n} 个`).join("、");
 });
+
+// Moves are undone newest first, so only the latest batch offers the button.
+const undoable = computed(() => entries.value.filter((e): e is Undo => e.kind === "undo" && !e.done).at(-1));
 
 // While the card is open it already lists these steps.
 const shown = computed(() => entries.value.filter((e) => !(e.kind === "step" && asks.value.some((a) => a.id === e.id))));
@@ -104,6 +104,16 @@ async function scrollDown() {
   log.value?.scrollTo({ top: log.value.scrollHeight });
 }
 
+async function undo(entry: Undo) {
+  entry.done = true;
+  const failed = await invoke<string[]>("undo_moves", { count: entry.count });
+  undoNote = "[deskmate] The user undid the most recent moves you made; look at the folders again before relying on file locations.\n\n";
+  const back = entry.count - failed.length;
+  await add({ kind: "assistant", text: back ? `已撤销，${back} 个已放回原处。` : "没能还原。" });
+  if (failed.length) await add({ kind: "notice", text: `这些没能放回去，可能已被改动，或原来的位置有了同名文件：\n${failed.join("\n")}` });
+  await refreshFiles();
+}
+
 function onEvent(e: AgentEvent) {
   if (e.type === "assistant") {
     for (const b of e.content) {
@@ -115,6 +125,7 @@ function onEvent(e: AgentEvent) {
     }
     return;
   }
+  if (e.name === "move_file" && !e.result.is_error) moved++;
   const step = entries.value.find((x): x is Step => x.kind === "step" && x.id === e.result.tool_use_id);
   if (!step) return;
   step.state = !e.result.is_error ? "ok" : e.result.content.includes('"code":"DENIED"') ? "denied" : "failed";
@@ -143,9 +154,11 @@ async function send() {
   prompt.value = "";
   busy.value = true;
   await add({ kind: "user", text: task });
-  const r = await runTask(task, history, approve, onEvent);
+  moved = 0;
+  const r = await runTask(undoNote + task, history, approve, onEvent);
   if (r.status === "done" || r.status === "truncated") {
     history = r.messages;
+    undoNote = "";
   }
   if (r.status !== "done") {
     // An aborted turn can end mid tool call, which the API would reject next time, so it isn't kept.
@@ -153,6 +166,7 @@ async function send() {
     if (r.error?.startsWith("401")) await editKey("这个 key 用不了，可能填错了或已失效。请在下面换一个。");
     else await add({ kind: "notice", text: [STOPPED[r.status], r.error, forgot].filter(Boolean).join("\n") });
   }
+  if (moved) await add({ kind: "undo", count: moved, done: false });
   busy.value = false;
   await refreshFiles();
   (keyBox.value ?? promptBox.value)?.focus();
@@ -214,6 +228,9 @@ onMounted(async () => {
           </component>
           <pre v-if="e.detail">{{ e.detail }}</pre>
         </component>
+        <button v-else-if="e.kind === 'undo'" v-show="e === undoable" type="button" class="undo" :disabled="busy" @click="undo(e)">
+          撤销这 {{ e.count }} 次移动
+        </button>
         <div v-else :class="e.kind">{{ e.text }}</div>
       </template>
 
@@ -226,7 +243,7 @@ onMounted(async () => {
                 <input v-model="a.checked" type="checkbox" />
                 <span class="ask-text">
                   <span class="file">{{ a.file }}</span>
-                  <span class="what" :class="{ danger: a.danger }">{{ a.what }}</span>
+                  <span class="what">{{ a.what }}</span>
                 </span>
               </label>
               <details v-if="a.content !== undefined">
@@ -333,8 +350,7 @@ summary { cursor: pointer; }
 .ask label:hover { background: var(--color-hover); }
 .ask input[type="checkbox"] { flex: none; width: 17px; height: 17px; margin: 4px 0 0; accent-color: var(--color-primary); }
 .ask-text { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 16px; overflow-wrap: anywhere; }
-.what { font-size: 0.87rem; color: var(--color-text-secondary); }
-.what.danger { color: var(--color-error); }
+.what { font-size: 0.87rem; color: var(--color-error); }
 .ask li details { margin: 0 8px 8px 37px; font-size: 0.87rem; }
 label:has(input:not(:checked)) .ask-text { opacity: 0.55; }
 label:has(input:not(:checked)) .file { text-decoration: line-through; }
@@ -352,6 +368,8 @@ button.primary:hover { background: var(--color-primary-hover); }
 button.primary:active { background: var(--color-primary-pressed); }
 button.quiet { background: transparent; color: var(--color-text-secondary); }
 button.quiet:hover { background: var(--color-hover); color: var(--color-text); }
+button.undo { align-self: flex-start; background: var(--color-surface); color: var(--color-primary); }
+button.undo:hover { background: var(--color-hover); }
 button:disabled { opacity: 0.5; cursor: default; pointer-events: none; }
 :focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
 </style>

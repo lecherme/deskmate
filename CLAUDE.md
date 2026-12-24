@@ -13,7 +13,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 - `npm run typecheck`
 - `npm run tauri dev` runs the desktop app; `npm run tauri build` packages it. `cargo test` in `src-tauri/` runs the Rust tests.
 - The `build` workflow on GitHub Actions makes a macOS arm64 dmg (artifact on the run page). It is started by hand; day to day, use `npm run tauri dev` on the Mac. It is ad-hoc signed, so macOS blocks the first open.
-- `npm run agent -- --provider minimax --model MiniMax-M4 "<task>"` runs a live task. Optional: `--workspace <dir>`, `--mode plan|craft` (default craft), `--yes` (approve every move/delete/overwrite without asking).
+- `npm run agent -- --provider minimax --model MiniMax-M4 "<task>"` runs a live task. Optional: `--workspace <dir>`, `--mode plan|craft` (default craft), `--yes` (approve every delete/overwrite without asking).
 
 ## Keys
 - Keys come from env vars (`MINIMAX_API_KEY`, `KIMI_API_KEY`, `GLM_API_KEY`, `DEEPSEEK_API_KEY`). Never commit them, never paste them in chat, and never place them inside an agent workspace.
@@ -23,7 +23,7 @@ A practice project: a hand-written WorkBuddy/Cowork-style desktop agent, built t
 
 ## Milestones
 - [x] M1: core loop, fs tools with workspace guard, and 10 tests. A live 8-step file-organizing task passed on MiniMax-M3.
-- [x] M2: harness. Tools have a `kind` (read/write/destructive). `move_file`/`delete_file` are destructive and need approval (denied by default), and so does `write_file` when it would overwrite. Plan mode exposes only read tools. The loop guard warns on the 3rd identical consecutive tool turn and stops on the 5th; no per-tool frequency cap, since that would flag batch moves. 23 tests. Live on MiniMax-M3: plan run left files untouched, craft run moved files and deleted .tmp files, and a denied delete was not retried.
+- [x] M2: harness. Tools have a `kind` (read/write/destructive). `delete_file` is destructive and needs approval (denied by default), and so does `write_file` when it would overwrite. `move_file` runs without asking because it never overwrites; the app offers an undo button after the turn (`undo_moves` in Rust), and the model is told when the user undoes. Plan mode exposes only read tools. The loop guard warns on the 3rd identical consecutive tool turn and stops on the 5th; no per-tool frequency cap, since that would flag batch moves. 23 tests. Live on MiniMax-M3: plan run left files untouched, craft run moved files and deleted .tmp files, and a denied delete was not retried.
 - [ ] M3: Tauri + Vue UI (chat, workspace picker, live tool trace, settings for model and key), packaged installer. Done so far: chat with follow-ups, live tool trace, one approval card per model turn (per-file checkboxes), in-memory key. `ui/agent.ts` runs the loop from `src/core`; tools are in `src-tauri/src/fs_tools.rs`, mirroring `src/tools/fs.ts` with shared specs in `src/tools/fs-specs.ts`. Missing: stop button, Plan mode, workspace picker, saved settings, Markdown rendering.
 - [ ] M4: skills (`skills/*/SKILL.md`, loaded on demand) and Office docs (pptx/docx/xlsx).
 - [ ] M5: scheduled tasks plus standing orders. Self-learning reviews that propose skill drafts, applied only after approval and undoable.

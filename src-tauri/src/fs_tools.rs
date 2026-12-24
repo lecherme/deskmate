@@ -121,7 +121,16 @@ pub fn write_file(root: &Path, path: &str, content: &str) -> ToolResult {
     Ok(format!("Wrote {} chars to {path}", content.chars().count()))
 }
 
-pub fn move_file(root: &Path, from: &str, to: &str) -> ToolResult {
+// What it takes to undo a move.
+#[derive(Debug)]
+pub struct Moved {
+    from: String,
+    to: String,
+    // Folders this move had to create, deepest first.
+    created: Vec<PathBuf>,
+}
+
+pub fn move_file(root: &Path, from: &str, to: &str) -> Result<Moved, ToolError> {
     let src = resolve(root, from)?;
     let dst = resolve(root, to)?;
     if src == root.canonicalize()? {
@@ -133,11 +142,27 @@ pub fn move_file(root: &Path, from: &str, to: &str) -> ToolResult {
     if present(&dst) {
         return Err(err("ALREADY_EXISTS", format!("{to} already exists"), "Pick another name, or include the file name if 'to' is a folder."));
     }
+    let created: Vec<PathBuf> = dst.ancestors().skip(1).take_while(|p| !present(p)).map(Path::to_path_buf).collect();
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::rename(src, dst)?;
-    Ok(format!("Moved {from} -> {to}"))
+    Ok(Moved { from: from.into(), to: to.into(), created })
+}
+
+// Puts files back, newest move first, and returns the paths that couldn't be restored.
+pub fn undo_moves(root: &Path, moves: Vec<Moved>) -> Vec<String> {
+    let mut failed = Vec::new();
+    for m in moves.into_iter().rev() {
+        if move_file(root, &m.to, &m.from).is_err() {
+            failed.push(m.to);
+        }
+        for dir in m.created {
+            // Only removes empty folders; anything put there since stays.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    failed
 }
 
 pub fn delete_file(root: &Path, path: &str) -> ToolResult {
@@ -251,5 +276,31 @@ mod tests {
         assert_eq!(code(delete_file(&f.ws, "../secret.txt")), "OUTSIDE_WORKSPACE");
         delete_file(&f.ws, "b.txt").unwrap();
         assert_eq!(code(delete_file(&f.ws, "b.txt")), "NOT_FOUND");
+    }
+
+    #[test]
+    fn undo_restores_files_and_removes_only_folders_it_created() {
+        let f = Fixture::new("undo");
+        fs::write(f.ws.join("b.txt"), "B").unwrap();
+        let moves = vec![
+            move_file(&f.ws, "a.txt", "x/y/a.txt").unwrap(),
+            move_file(&f.ws, "b.txt", "x/b.txt").unwrap(),
+            move_file(&f.ws, "x/b.txt", "docs/c.txt").unwrap(),
+        ];
+        assert!(undo_moves(&f.ws, moves).is_empty());
+        assert_eq!(list_dir(&f.ws, ".").unwrap(), "a.txt\nb.txt\ndocs/");
+        assert_eq!(fs::read_to_string(f.ws.join("b.txt")).unwrap(), "B");
+    }
+
+    #[test]
+    fn undo_never_overwrites_and_reports_what_it_could_not_restore() {
+        let f = Fixture::new("undo-fail");
+        fs::write(f.ws.join("b.txt"), "B").unwrap();
+        let moves = vec![move_file(&f.ws, "a.txt", "x/a.txt").unwrap(), move_file(&f.ws, "b.txt", "x/b.txt").unwrap()];
+        fs::write(f.ws.join("a.txt"), "new").unwrap();
+        assert_eq!(undo_moves(&f.ws, moves), ["x/a.txt"]);
+        assert_eq!(fs::read_to_string(f.ws.join("a.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(f.ws.join("x/a.txt")).unwrap(), "A");
+        assert!(f.ws.join("b.txt").exists());
     }
 }

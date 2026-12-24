@@ -7,11 +7,14 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use fs_tools::{ToolError, ToolResult};
+use fs_tools::{Moved, ToolError, ToolResult};
 use serde_json::Value;
 use tauri::{Manager, State};
 
 struct Workspace(PathBuf);
+
+// Moves made since the app started, newest last.
+struct MoveLog(Mutex<Vec<Moved>>);
 
 // Held in memory only: gone when the app closes. Starts from initial_key().
 struct ApiKey(Mutex<Option<String>>);
@@ -53,8 +56,18 @@ fn write_file(ws: State<Workspace>, path: String, content: String) -> ToolResult
 }
 
 #[tauri::command(async)]
-fn move_file(ws: State<Workspace>, from: String, to: String) -> ToolResult {
-    fs_tools::move_file(&ws.0, &from, &to)
+fn move_file(ws: State<Workspace>, log: State<MoveLog>, from: String, to: String) -> ToolResult {
+    let moved = fs_tools::move_file(&ws.0, &from, &to)?;
+    log.0.lock().unwrap().push(moved);
+    Ok(format!("Moved {from} -> {to}"))
+}
+
+// Undoes the last `count` moves. For the user's undo button; the model has no tool for it.
+#[tauri::command(async)]
+fn undo_moves(ws: State<Workspace>, log: State<MoveLog>, count: usize) -> Vec<String> {
+    let mut log = log.0.lock().unwrap();
+    let start = log.len().saturating_sub(count);
+    fs_tools::undo_moves(&ws.0, log.split_off(start))
 }
 
 #[tauri::command(async)]
@@ -108,9 +121,10 @@ fn main() {
             app.manage(Workspace(root));
             Ok(())
         })
+        .manage(MoveLog(Mutex::new(Vec::new())))
         .manage(ApiKey(Mutex::new(initial_key())))
         .invoke_handler(tauri::generate_handler![
-            list_dir, read_file, write_file, move_file, delete_file, file_exists, has_key, set_key, complete
+            list_dir, read_file, write_file, move_file, undo_moves, delete_file, file_exists, has_key, set_key, complete
         ])
         .run(tauri::generate_context!())
         .expect("failed to start deskmate");
