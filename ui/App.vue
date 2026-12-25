@@ -192,6 +192,7 @@ async function send() {
     return editKey("好，在下面粘贴新的 key 就行。");
   }
   prompt.value = "";
+  promptBox.value?.focus(); // so the user can keep typing while it works
   await run(task, planFirst.value ? "plan" : "craft");
 }
 
@@ -380,8 +381,10 @@ onMounted(async () => {
       <button type="button" class="quiet toggle" :aria-pressed="planFirst" :disabled="busy" title="只看文件，先给你一份计划，你同意后才动手" @click="planFirst = !planFirst">
         {{ planFirst ? "✓ " : "" }}先出计划
       </button>
-      <button v-if="busy" type="button" class="stop" :disabled="stopping" @click="stop">{{ stopping ? "停止中…" : "停止" }}</button>
-      <button v-if="!busy || prompt.trim()" class="primary" :disabled="!prompt.trim() || stopping">发送</button>
+      <button v-if="!busy || prompt.trim()" class="primary round" :disabled="!prompt.trim() || stopping" aria-label="发送" title="发送">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" /></svg>
+      </button>
+      <button v-if="busy" type="button" class="stop round" :disabled="stopping" :aria-label="stopping ? '停止中' : '停止'" :title="stopping ? '停止中…' : '停止'" @click="stop"></button>
     </form>
 
     <footer>
@@ -507,12 +510,15 @@ label:has(input:not(:checked)) .file { text-decoration: line-through; }
 
 form { display: flex; gap: 8px; }
 form input { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 12px; padding: 9px 14px; }
-button { font: inherit; padding: 8px 16px; border: 0; border-radius: 12px; cursor: pointer; transition: background 0.15s; }
+button { font: inherit; padding: 8px 16px; border: 0; border-radius: 12px; cursor: pointer; transition: background 0.15s, box-shadow 0.15s; }
 button.primary { background: var(--color-primary); color: var(--color-on-primary); }
 button.primary:hover { background: var(--color-primary-hover); }
 button.primary:active { background: var(--color-primary-pressed); }
-button.stop { background: var(--color-hover); color: var(--color-text); }
-button.stop:hover { background: var(--color-border); }
+button.round { flex: none; align-self: center; display: grid; place-items: center; width: 38px; height: 38px; padding: 0; border-radius: 50%; }
+button.stop { background: var(--color-text); }
+button.stop::after { content: ""; width: 12px; height: 12px; border-radius: 3px; background: var(--color-bg); }
+button.stop:hover { box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-error) 20%, transparent); }
+button.stop:active { background: color-mix(in srgb, var(--color-text) 70%, var(--color-bg)); }
 button.quiet { background: transparent; color: var(--color-text-secondary); }
 button.quiet:hover { background: var(--color-hover); color: var(--color-text); }
 button.toggle { flex: none; }
