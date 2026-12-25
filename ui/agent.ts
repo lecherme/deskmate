@@ -68,6 +68,7 @@ type RunOptions = {
   mode: Mode;
   onMessage: (m: Message) => void;
   signal: AbortSignal;
+  inbox: string[];
 };
 
 export function runTask({ promptFolders, about, signal, ...rest }: RunOptions) {

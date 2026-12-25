@@ -52,14 +52,17 @@ export type RunOptions = {
   onMessage?: (m: Message) => void;
   // Aborting ends the run: tools that haven't started are skipped, and the model is told so.
   signal?: AbortSignal;
+  // Messages the user sends while this runs. The caller adds to it; the loop empties it when it
+  // passes them on. While any wait, tools that change files are held back, so the model can rethink.
+  inbox?: string[];
 };
 
 export async function runAgent(opts: RunOptions): Promise<RunResult> {
-  const { model, ctx, onEvent, signal } = opts;
+  const { model, ctx, onEvent, signal, inbox = [] } = opts;
   const maxSteps = opts.maxSteps ?? 30;
   const plan = opts.mode === "plan";
   const byName = new Map(opts.tools.map((t) => [t.spec.name, t]));
-  const guard = new LoopGuard();
+  let guard = new LoopGuard();
   const messages: Message[] = [...(opts.history ?? [])];
   const push = (m: Message) => {
     messages.push(m);
@@ -95,11 +98,17 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
       .join("");
     const calls = res.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
 
+    if (calls.length === 0 && inbox.length && !signal?.aborted) {
+      push({ role: "user", content: (plan ? PLAN_NOTE : "") + inbox.splice(0).join("\n") });
+      continue;
+    }
     if (calls.length === 0) {
       const status = res.stopReason === "max_tokens" ? "truncated" : "done";
       return { status, text, messages, steps: step, usage };
     }
 
+    // Repeating a call after the user steps in isn't a loop.
+    if (inbox.length) guard = new LoopGuard();
     const verdict = guard.check(calls);
     if (verdict === "stop") {
       return { status: "loop", text, messages, steps: step, usage, error: `same tool calls repeated ${guard.count} times` };
@@ -108,10 +117,10 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
     // Cut off by the token limit: the last call's arguments may be incomplete, such as half a file.
     const cut = res.stopReason === "max_tokens" ? calls.find((c) => c === res.content.at(-1)) : undefined;
     const whole = calls.filter((c) => c !== cut);
-    const decided = await askForAll(whole, byName, ctx, plan, opts.approve);
+    const decided = inbox.length ? new Map<string, boolean>() : await askForAll(whole, byName, ctx, plan, opts.approve);
     const results: ContentBlock[] = [];
     for (const call of calls) {
-      const result = call === cut ? cutOff(call) : await runTool(byName.get(call.name), call, ctx, plan, opts.approve, decided, signal);
+      const result = call === cut ? cutOff(call) : await runTool(byName.get(call.name), call, ctx, plan, opts.approve, decided, signal, inbox);
       results.push(result);
       onEvent?.({ type: "tool_result", name: call.name, result });
     }
@@ -121,6 +130,8 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
         text: `[deskmate] You have made the same tool calls ${guard.count} times in a row and got the same kind of result. Do not repeat them. Try a different approach, or stop and tell the user what is blocking you.`,
       });
     }
+    // After a stop they stay in the inbox, so the caller can give them back to the user.
+    if (inbox.length && !signal?.aborted) results.push({ type: "text", text: INTERJECT_NOTE + inbox.splice(0).join("\n") });
     push({ role: "user", content: results });
   }
   return { status: "max_steps", text, messages, steps: maxSteps, usage };
@@ -130,6 +141,10 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
 // so switching doesn't lose the cached prefix; runTool is what blocks changes.
 export const PLAN_NOTE =
   "[deskmate] Plan mode, for this message only: you can look at files, but every tool that changes them is blocked, so don't call those. Look at what you need, then reply with a short, concrete plan in plain language: which files change and how, and which get deleted or overwritten. The user has a button to start it, so don't ask for permission. If the message is only a question, just answer it.\n\n";
+
+// Goes in front of what the user said mid-run; the chat finds those messages by it.
+export const INTERJECT_NOTE =
+  "[deskmate] The user sent this while you were working. Steps marked INTERRUPTED were not run. Follow the new message, and carry on with the rest of the task unless it says otherwise.\n\n";
 
 async function needsApproval(tool: Tool, call: ToolUseBlock, ctx: ToolContext): Promise<boolean> {
   return tool.kind === "destructive" || !!(await tool.needsApproval?.(call.input, ctx));
@@ -175,6 +190,7 @@ async function runTool(
   approve: Approver | undefined,
   decided: Map<string, boolean>,
   signal: AbortSignal | undefined,
+  inbox: string[],
 ): Promise<ToolResultBlock> {
   const fail = (code: string, message: string, hint?: string) => failure(call, code, message, hint);
   if (signal?.aborted) return fail("STOPPED", `The user stopped the run before ${call.name} started; nothing was done`);
@@ -182,10 +198,14 @@ async function runTool(
   if (plan && tool.kind !== "read") {
     return fail("PLAN_MODE", `${call.name} changes files and is not allowed in Plan mode`, "Describe this step in your plan instead.");
   }
+  const held = () => fail("INTERRUPTED", `The user sent a new message before ${call.name} started; nothing was done`, "Read the message, then call it again only if it still fits.");
+  if (inbox.length && tool.kind !== "read") return held();
   try {
     // Checked again here: an earlier call in this turn may have created the file this one overwrites.
     let ok = decided.get(call.id);
     if (ok === undefined && (await needsApproval(tool, call, ctx))) ok = (await approve?.([request(call)]))?.[0] === true;
+    // The user may have typed instead of answering the question above.
+    if (inbox.length && tool.kind !== "read") return held();
     if (ok === false) {
       return fail("DENIED", `The user did not approve ${call.name}`, "Do not retry the same call. Continue without it or ask the user.");
     }

@@ -2,10 +2,11 @@ import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { PLAN_NOTE, runAgent } from "../src/core/loop.js";
+import { INTERJECT_NOTE, PLAN_NOTE, runAgent } from "../src/core/loop.js";
 import { ToolError, type Tool } from "../src/core/tools.js";
 import type { ContentBlock, ModelClient, ModelRequest, ModelResponse } from "../src/core/types.js";
 import { fsTools } from "../src/tools/fs.js";
+import { show, type Entry } from "../ui/transcript.js";
 
 // Replays canned responses and records every request it receives.
 function scripted(...turns: Array<ContentBlock[] | Partial<ModelResponse> | Error>) {
@@ -303,5 +304,70 @@ describe("stopping", () => {
     const model: ModelClient = { complete: async () => { stop.abort(); throw new Error("cancelled"); } };
     const r = await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, signal: stop.signal });
     expect(r.status).toBe("stopped");
+  });
+});
+
+describe("messages sent while it works", () => {
+  const del = call("d", "delete_file", { path: "notes.txt" });
+
+  it("holds back changes not yet started, still runs reads, and passes the message on", async () => {
+    const workspace = await ws();
+    const inbox: string[] = [];
+    const first: Tool = { kind: "write", spec: { name: "first", description: "", input_schema: { type: "object" } }, run: async () => (inbox.push("keep notes"), "ran") };
+    const { model, requests } = scripted([call("a", "first", {}), call("r", "read_file", { path: "notes.txt" }), del], [text("ok")]);
+    const r = await runAgent({
+      model, tools: [first, ...fsTools], system: "s", task: "x", ctx: { workspace }, inbox, approve: async (cs) => cs.map(() => true),
+    });
+
+    expect(r.status).toBe("done");
+    expect(inbox).toEqual([]);
+    const sent = requests[1].messages.at(-1)!.content as any[];
+    expect(sent.slice(0, 2).map((b) => b.content)).toEqual(["ran", "hello"]);
+    expect(JSON.parse(sent[2].content).error.code).toBe("INTERRUPTED");
+    expect(sent[3]).toEqual({ type: "text", text: `${INTERJECT_NOTE}keep notes` });
+    await access(path.join(workspace, "notes.txt"));
+
+    const entries: Entry[] = [];
+    for (const m of r.messages) show(entries, m, []);
+    expect(entries.filter((e) => e.kind === "user").map((e: any) => e.text)).toEqual(["x", "keep notes"]);
+  });
+
+  it("does not ask about calls the model chose before seeing the message", async () => {
+    const workspace = await ws();
+    const inbox = ["keep notes"];
+    let asked = 0;
+    const { model } = scripted([del], [text("ok")]);
+    await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, inbox, approve: async (cs) => (asked++, cs.map(() => true)) });
+    expect(asked).toBe(0);
+    await access(path.join(workspace, "notes.txt"));
+  });
+
+  it("treats typing instead of answering the approval question as interrupted, not denied", async () => {
+    const workspace = await ws();
+    const inbox: string[] = [];
+    const { model, requests } = scripted([del], [text("ok")]);
+    await runAgent({
+      model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, inbox, approve: async (cs) => (inbox.push("wait"), cs.map(() => false)),
+    });
+    const [result] = requests[1].messages.at(-1)!.content as any[];
+    expect(JSON.parse(result.content).error.code).toBe("INTERRUPTED");
+  });
+
+  it("keeps going when the message arrives during the final answer, still in plan mode", async () => {
+    const workspace = await ws();
+    const { model, requests } = scripted([text("first")], [text("second")]);
+    const r = await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace }, inbox: ["one", "two"], mode: "plan" });
+    expect(r.text).toBe("second");
+    expect(requests[1].messages.at(-1)).toEqual({ role: "user", content: `${PLAN_NOTE}one\ntwo` });
+  });
+
+  it("leaves the message in the inbox when the user stops", async () => {
+    const workspace = await ws();
+    const inbox: string[] = [];
+    const stop = new AbortController();
+    const first: Tool = { kind: "read", spec: { name: "first", description: "", input_schema: { type: "object" } }, run: async () => (inbox.push("hm"), stop.abort(), "ran") };
+    const r = await runAgent({ model: scripted([call("a", "first", {})]).model, tools: [first], system: "s", task: "x", ctx: { workspace }, inbox, signal: stop.signal });
+    expect(r.status).toBe("stopped");
+    expect(inbox).toEqual(["hm"]);
   });
 });

@@ -1,9 +1,10 @@
 // Turns conversation messages into what the chat shows. Used both live and for saved
 // chats, so the screen always matches what the model remembers.
+import { INTERJECT_NOTE } from "../src/core/loop.js";
 import type { Message, TextBlock, ToolResultBlock, ToolUseBlock } from "../src/core/types.js";
 import { stripNotes, type Folder } from "./notes.js";
 
-export type State = "waiting" | "ok" | "failed" | "denied" | "stopped" | "planned";
+export type State = "waiting" | "ok" | "failed" | "denied" | "stopped" | "planned" | "interrupted";
 type Step = { kind: "step"; id: string; name: string; label: string; state: State; detail: string };
 export type Undo = { kind: "undo"; count: number; done: boolean };
 export type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step | Undo;
@@ -57,15 +58,17 @@ export function show(entries: Entry[], m: Message, folders: Folder[]): number {
     if (b.type === "text" && m.role === "assistant") {
       const text = (b as TextBlock).text.trim();
       if (text) entries.push({ kind: "assistant", text });
+    } else if (b.type === "text" && (b as TextBlock).text.startsWith(INTERJECT_NOTE)) {
+      entries.push({ kind: "user", text: (b as TextBlock).text.slice(INTERJECT_NOTE.length) });
     } else if (b.type === "tool_use") {
       const c = b as ToolUseBlock;
       entries.push({ kind: "step", id: c.id, name: c.name, label: describe(c.name, c.input, folders), state: "waiting", detail: "" });
     } else if (b.type === "tool_result") {
       const result = b as ToolResultBlock;
-      const step = entries.findLast((e): e is Step => e.kind === "step" && e.id === result.tool_use_id);
+      const step = [...entries].reverse().find((e): e is Step => e.kind === "step" && e.id === result.tool_use_id);
       if (!step) continue;
       const code = result.is_error ? JSON.parse(result.content).error.code : "";
-      step.state = !code ? "ok" : code === "DENIED" ? "denied" : code === "STOPPED" ? "stopped" : code === "PLAN_MODE" ? "planned" : "failed";
+      step.state = !code ? "ok" : code === "DENIED" ? "denied" : code === "STOPPED" ? "stopped" : code === "PLAN_MODE" ? "planned" : code === "INTERRUPTED" ? "interrupted" : "failed";
       step.detail = step.state === "ok" || step.state === "failed" ? detailOf(step.name, result) : "";
       if (CHANGES.has(step.name) && step.state === "ok") changed++;
     }

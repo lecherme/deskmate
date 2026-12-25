@@ -34,6 +34,7 @@ let promptFolders: Folder[] = []; // what this chat's system prompt says; fixed 
 let knownFolders: Folder[] = []; // what the model was last told
 let stopper: AbortController | undefined;
 const stopping = ref(false);
+const inbox = ref<string[]>([]); // sent while it works, not yet seen by the model
 const planFirst = ref(false); // the 先出计划 switch
 const planReady = ref(false); // the last answer is a plan the user can start
 let undoNote = ""; // UNDO_NOTE after an undo, until the next message carries it
@@ -51,6 +52,7 @@ const STATE: Record<State, { icon: string; text: string }> = {
   denied: { icon: "–", text: "按你的意思跳过了" },
   stopped: { icon: "–", text: "停止了，没有做" },
   planned: { icon: "–", text: "先不做，只写进计划" },
+  interrupted: { icon: "–", text: "先没做，等它看完你的新消息" },
 };
 const STOPPED: Record<Exclude<RunStatus, "done" | "stopped">, string> = {
   max_steps: "步数用完了，任务可能没做完。",
@@ -167,6 +169,8 @@ async function removeChat(chat: ChatInfo) {
 }
 
 function approve(calls: ApprovalRequest[]): Promise<boolean[]> {
+  // The user just said something: the loop holds these steps back, so there is nothing to ask.
+  if (inbox.value.length) return Promise.resolve(calls.map(() => false));
   asks.value = calls.map(toAsk);
   scrollDown();
   return new Promise((resolve) => {
@@ -181,13 +185,24 @@ function approve(calls: ApprovalRequest[]): Promise<boolean[]> {
 
 async function send() {
   const task = prompt.value.trim();
-  if (!task || busy.value) return;
+  if (!task || stopping.value) return;
+  if (busy.value) return interject(task);
   if (hasPastedKey(task) || (isKeyTalk(task) && task !== notKeyTalk)) {
     await add({ kind: "user", text: hideKeys(task) });
     return editKey("好，在下面粘贴新的 key 就行。");
   }
   prompt.value = "";
   await run(task, planFirst.value ? "plan" : "craft");
+}
+
+async function interject(text: string) {
+  if (hasPastedKey(text) || isKeyTalk(text)) {
+    return add({ kind: "notice", text: "这句没有发出去。要换 key，等它做完或先按停止。" });
+  }
+  prompt.value = "";
+  inbox.value.push(text);
+  answer(false); // an open approval card is out of date now; the loop holds those steps back
+  await scrollDown();
 }
 
 async function startPlan() {
@@ -221,6 +236,7 @@ async function run(task: string, mode: Mode, note = "") {
     approve,
     mode,
     signal: stopper.signal,
+    inbox: inbox.value,
     onMessage(m) {
       void save({ type: "message", ...m });
       changed += show(entries.value, m, folders.value);
@@ -237,6 +253,8 @@ async function run(task: string, mode: Mode, note = "") {
   if (changed) await add({ kind: "undo", count: changed, done: false });
   planReady.value = mode === "plan" && r.status === "done";
   if (planReady.value) await scrollDown();
+  // Whatever the model never got to see goes back into the box.
+  prompt.value = [...inbox.value.splice(0), prompt.value].filter(Boolean).join(" ");
   busy.value = false;
   chats.value = await listChats();
   await refreshFiles();
@@ -345,6 +363,10 @@ onMounted(async () => {
           </div>
         </div>
       </Transition>
+      <div v-for="(text, i) in inbox" :key="`inbox${i}`" class="queued">
+        <div class="user">{{ text }}</div>
+        <span class="muted hint">做完手上这步就看</span>
+      </div>
       <p v-if="busy && !asks.length" class="muted thinking">正在处理…</p>
     </section>
 
@@ -354,12 +376,12 @@ onMounted(async () => {
       <button v-if="hasKey" type="button" class="quiet" @click="cancelKey">取消</button>
     </form>
     <form v-else @submit.prevent="send">
-      <input ref="promptBox" v-model="prompt" placeholder="要我做什么？按回车发送" />
+      <input ref="promptBox" v-model="prompt" :placeholder="busy ? '想补充什么，直接说' : '要我做什么？按回车发送'" />
       <button type="button" class="quiet toggle" :aria-pressed="planFirst" :disabled="busy" title="只看文件，先给你一份计划，你同意后才动手" @click="planFirst = !planFirst">
         {{ planFirst ? "✓ " : "" }}先出计划
       </button>
       <button v-if="busy" type="button" class="stop" :disabled="stopping" @click="stop">{{ stopping ? "停止中…" : "停止" }}</button>
-      <button v-else class="primary" :disabled="!prompt.trim()">发送</button>
+      <button v-if="!busy || prompt.trim()" class="primary" :disabled="!prompt.trim() || stopping">发送</button>
     </form>
 
     <footer>
@@ -453,6 +475,7 @@ summary { cursor: pointer; }
 /* The latest question stays in view while its answer scrolls below it. */
 .user-row { position: sticky; top: -12px; z-index: 1; display: flex; justify-content: flex-end; padding: 8px 0; background: var(--color-bg); }
 .user { max-width: 85%; max-height: 25vh; overflow: auto; background: var(--color-hover); border-radius: 16px 16px 4px 16px; padding: 8px 14px; }
+.queued { display: flex; flex-direction: column; align-items: flex-end; }
 .notice { color: var(--color-error); }
 
 .step { font-size: 0.9rem; color: var(--color-text-secondary); }
