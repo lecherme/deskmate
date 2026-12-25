@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::access::{Access, Need};
+use crate::file_kind::kind_of;
 use crate::trash::to_trash;
 
 // Keep in sync with src/tools/fs-specs.ts.
@@ -82,8 +83,16 @@ pub fn read_file(access: &Access, path: &str, offset: Option<usize>) -> ToolResu
     if meta.len() > MAX_FILE_BYTES {
         return Err(err("TOO_LARGE", format!("{path} is larger than 20 MB"), "Tell the user it is too large to read."));
     }
-    let text = String::from_utf8(fs::read(file)?)
-        .map_err(|_| err("NOT_TEXT", format!("{path} is not a UTF-8 text file"), "Judge it by its name, or tell the user you can't read it."))?;
+    let bytes = fs::read(file)?;
+    if let Some(kind) = kind_of(&bytes) {
+        return Err(err(
+            "UNSUPPORTED_TYPE",
+            format!("Going by its contents, {path} is {kind}. Its text can't be read yet"),
+            "You can still move, rename or delete it. If the user needs what is inside, say what kind of file it is and that you can't read it yet. If the name has the wrong extension, mention that.",
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| err("NOT_TEXT", format!("{path} is not a text file, and its type is unknown"), "Judge it by its name, or tell the user you can't read it."))?;
     let lines: Vec<&str> = text.split('\n').collect();
     let start = offset.unwrap_or(1).max(1);
     let mut body: Vec<&str> = Vec::new();
@@ -327,8 +336,12 @@ mod tests {
         assert_eq!(read_file(&f.a, "docs/sub/b.md", None).unwrap(), "你好");
         assert_eq!(code(read_file(&f.a, "docs", None)), "IS_DIRECTORY");
         assert_eq!(code(read_file(&f.a, "nope", None)), "NOT_FOUND");
-        fs::write(f.ws.join("img"), [0xff, 0xfe]).unwrap();
+        fs::write(f.ws.join("img"), [0xff, 0x00, 0x01]).unwrap();
         assert_eq!(code(read_file(&f.a, "img", None)), "NOT_TEXT");
+        fs::write(f.ws.join("report.docx"), "%PDF-1.7\n").unwrap();
+        let e = read_file(&f.a, "report.docx", None).unwrap_err();
+        assert_eq!(e.code, "UNSUPPORTED_TYPE");
+        assert!(e.message.contains("a PDF document"));
         assert!(exists(&f.a, "a.txt").unwrap());
         assert!(!exists(&f.a, "new.txt").unwrap());
     }

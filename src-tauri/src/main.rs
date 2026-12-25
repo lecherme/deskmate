@@ -3,6 +3,7 @@
 
 mod access;
 mod chats;
+mod file_kind;
 mod fs_tools;
 mod trash;
 
