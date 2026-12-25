@@ -510,6 +510,7 @@ label:has(input:not(:checked)) .file { text-decoration: line-through; }
 
 form { display: flex; gap: 8px; }
 form input { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 12px; padding: 9px 14px; }
+form input::placeholder { color: var(--color-text-secondary); opacity: 1; }
 button { font: inherit; padding: 8px 16px; border: 0; border-radius: 12px; cursor: pointer; transition: background 0.15s; }
 button.primary { background: var(--color-primary); color: var(--color-on-primary); }
 button.primary:hover { background: var(--color-primary-hover); }
