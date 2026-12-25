@@ -105,10 +105,13 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
       return { status: "loop", text, messages, steps: step, usage, error: `same tool calls repeated ${guard.count} times` };
     }
 
-    const decided = await askForAll(calls, byName, ctx, plan, opts.approve);
+    // Cut off by the token limit: the last call's arguments may be incomplete, such as half a file.
+    const cut = res.stopReason === "max_tokens" ? calls.find((c) => c === res.content.at(-1)) : undefined;
+    const whole = calls.filter((c) => c !== cut);
+    const decided = await askForAll(whole, byName, ctx, plan, opts.approve);
     const results: ContentBlock[] = [];
     for (const call of calls) {
-      const result = await runTool(byName.get(call.name), call, ctx, plan, opts.approve, decided, signal);
+      const result = call === cut ? cutOff(call) : await runTool(byName.get(call.name), call, ctx, plan, opts.approve, decided, signal);
       results.push(result);
       onEvent?.({ type: "tool_result", name: call.name, result });
     }
@@ -154,6 +157,16 @@ async function askForAll(
   return new Map(asking.map((c, i) => [c.id, answers[i] === true]));
 }
 
+const failure = (call: ToolUseBlock, code: string, message: string, hint?: string): ToolResultBlock => ({
+  type: "tool_result",
+  tool_use_id: call.id,
+  is_error: true,
+  content: JSON.stringify({ error: { code, message, ...(hint && { hint }) } }),
+});
+
+const cutOff = (call: ToolUseBlock) =>
+  failure(call, "CUT_OFF", `Your reply hit the length limit, so ${call.name} was incomplete and was not run`, "Send it again with less text, or split it into several files.");
+
 async function runTool(
   tool: Tool | undefined,
   call: ToolUseBlock,
@@ -163,12 +176,7 @@ async function runTool(
   decided: Map<string, boolean>,
   signal: AbortSignal | undefined,
 ): Promise<ToolResultBlock> {
-  const fail = (code: string, message: string, hint?: string): ToolResultBlock => ({
-    type: "tool_result",
-    tool_use_id: call.id,
-    is_error: true,
-    content: JSON.stringify({ error: { code, message, ...(hint && { hint }) } }),
-  });
+  const fail = (code: string, message: string, hint?: string) => failure(call, code, message, hint);
   if (signal?.aborted) return fail("STOPPED", `The user stopped the run before ${call.name} started; nothing was done`);
   if (!tool) return fail("UNKNOWN_TOOL", `No tool named ${call.name}`, "Use one of the listed tools.");
   if (plan && tool.kind !== "read") {

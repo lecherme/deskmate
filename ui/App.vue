@@ -62,8 +62,8 @@ const STOPPED: Record<Exclude<RunStatus, "done" | "stopped">, string> = {
 function toAsk({ id, name, input }: ApprovalRequest): Ask {
   const i = input as any;
   const common = { id, checked: true, file: short(String(i?.path), folders.value) };
-  if (name === "write_file") return { ...common, verb: "替换", what: "换成新内容，原内容会丢失", content: String(i?.content) };
-  return { ...common, verb: "删除", what: "永久删除，无法恢复" };
+  if (name === "write_file") return { ...common, verb: "替换", what: "换成新内容，原来的放进废纸篓", content: String(i?.content) };
+  return { ...common, verb: "删除", what: "移到废纸篓" };
 }
 
 // "替换 1 个、删除 2 个", from the rows still ticked.
@@ -73,7 +73,7 @@ const chosen = computed(() => {
   return [...counts].map(([verb, n]) => `${verb} ${n} 个`).join("、");
 });
 
-// Moves are undone newest first, so only the latest batch offers the button.
+// Changes are undone newest first, so only the latest batch offers the button.
 const undoable = computed(() => entries.value.filter((e): e is Undo => e.kind === "undo" && !e.done).at(-1));
 
 // While the card is open it already lists these steps.
@@ -102,13 +102,13 @@ async function scrollDown() {
 
 async function undo(entry: Undo) {
   entry.done = true;
-  const failed = await invoke<string[]>("undo_moves", { count: entry.count });
+  const failed = await invoke<string[]>("undo_changes", { count: entry.count });
   undoNote = UNDO_NOTE;
   const back = entry.count - failed.length;
-  const text = back ? `已撤销，${back} 个已放回原处。` : "没能还原。";
+  const text = back ? `已撤销 ${back} 处改动。` : "没能还原。";
   await add({ kind: "assistant", text });
   await save({ type: "undo", text });
-  if (failed.length) await add({ kind: "notice", text: `这些没能放回去，可能已被改动，或原来的位置有了同名文件：\n${failed.join("\n")}` });
+  if (failed.length) await add({ kind: "notice", text: `这些没能还原，可能你后来改过，或原来的位置有了同名文件。删除和替换前的文件还在废纸篓里：\n${failed.join("\n")}` });
   await refreshFiles();
 }
 
@@ -212,7 +212,7 @@ async function run(task: string, mode: Mode, note = "") {
     await save({ type: "folders", folders: folders.value });
   }
   stopper = new AbortController();
-  let moved = 0;
+  let changed = 0;
   const r = await runTask({
     task: text,
     history,
@@ -223,7 +223,7 @@ async function run(task: string, mode: Mode, note = "") {
     signal: stopper.signal,
     onMessage(m) {
       void save({ type: "message", ...m });
-      moved += show(entries.value, m, folders.value);
+      changed += show(entries.value, m, folders.value);
       void scrollDown();
     },
   });
@@ -234,7 +234,7 @@ async function run(task: string, mode: Mode, note = "") {
     if (r.error?.startsWith("401")) await editKey("这个 key 用不了，可能填错了或已失效。请在下面换一个。");
     else await add({ kind: "notice", text: [STOPPED[r.status], r.error].filter(Boolean).join("\n") });
   }
-  if (moved) await add({ kind: "undo", count: moved, done: false });
+  if (changed) await add({ kind: "undo", count: changed, done: false });
   planReady.value = mode === "plan" && r.status === "done";
   if (planReady.value) await scrollDown();
   busy.value = false;
@@ -309,7 +309,7 @@ onMounted(async () => {
           <pre v-if="e.detail">{{ e.detail }}</pre>
         </component>
         <button v-else-if="e.kind === 'undo'" v-show="e === undoable" type="button" class="undo" :disabled="busy" @click="undo(e)">
-          撤销这 {{ e.count }} 次移动
+          撤销这 {{ e.count }} 处改动
         </button>
         <div v-else-if="e.kind === 'user'" class="user-row"><div class="user">{{ e.text }}</div></div>
         <Markdown v-else-if="e.kind === 'assistant'" :text="e.text" />
@@ -470,7 +470,7 @@ summary { cursor: pointer; }
 .ask label:hover { background: var(--color-hover); }
 .ask input[type="checkbox"] { flex: none; width: 17px; height: 17px; margin: 4px 0 0; accent-color: var(--color-primary); }
 .ask-text { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 16px; overflow-wrap: anywhere; }
-.what { font-size: 0.87rem; color: var(--color-error); }
+.what { font-size: 0.87rem; color: var(--color-text-secondary); }
 .ask li details { margin: 0 8px 8px 37px; font-size: 0.87rem; }
 label:has(input:not(:checked)) .ask-text { opacity: 0.55; }
 label:has(input:not(:checked)) .file { text-decoration: line-through; }

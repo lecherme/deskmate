@@ -51,7 +51,7 @@ export const fsSpecs = {
   },
   delete_file: {
     name: "delete_file",
-    description: "Permanently delete one file. Folders are not deleted.",
+    description: "Delete one file. Folders are not deleted.",
     input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
   },
 } satisfies Record<string, ToolSpec>;

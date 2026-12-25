@@ -198,6 +198,27 @@ describe("approval for destructive tools", () => {
   });
 });
 
+describe("replies cut off by the token limit", () => {
+  it("runs the complete calls and refuses the unfinished last one", async () => {
+    const workspace = await ws();
+    const { model, requests } = scripted(
+      {
+        content: [call("a", "write_file", { path: "a.txt", content: "whole" }), call("b", "write_file", { path: "b.txt", content: "hal" })],
+        stopReason: "max_tokens",
+      },
+      [text("ok")],
+    );
+    const r = await runAgent({ model, tools: fsTools, system: "s", task: "x", ctx: { workspace } });
+
+    expect(r.status).toBe("done");
+    expect(await readFile(path.join(workspace, "a.txt"), "utf8")).toBe("whole");
+    await expect(access(path.join(workspace, "b.txt"))).rejects.toThrow();
+    const results = requests[1].messages.at(-1)!.content as any[];
+    expect(results.map((b) => b.tool_use_id)).toEqual(["a", "b"]);
+    expect(JSON.parse(results[1].content).error.code).toBe("CUT_OFF");
+  });
+});
+
 describe("plan mode", () => {
   it("says so in the task and leaves the prompt and tools alone, so the cached prefix stays valid", async () => {
     const workspace = await ws();

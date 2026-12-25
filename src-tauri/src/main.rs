@@ -4,13 +4,14 @@
 mod access;
 mod chats;
 mod fs_tools;
+mod trash;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use access::{can_share, Access, Folder};
-use fs_tools::{Moved, ToolError, ToolResult};
+use fs_tools::{Change, ToolError, ToolResult};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
@@ -26,8 +27,18 @@ impl Shared {
     }
 }
 
-// Moves made since the app started, newest last.
-struct MoveLog(Mutex<Vec<Moved>>);
+// Changes the agent made since the app started, newest last. `backups` holds the files they
+// replaced or deleted; it is emptied at the next start, after which only the trash has them.
+struct ChangeLog {
+    changes: Mutex<Vec<Change>>,
+    backups: PathBuf,
+}
+
+impl ChangeLog {
+    fn add(&self, change: Change) {
+        self.changes.lock().unwrap().push(change);
+    }
+}
 
 // The key in use. Starts from initial_key(); set_key() replaces it.
 struct ApiKey(Mutex<Option<String>>);
@@ -74,28 +85,29 @@ fn read_file(shared: State<Shared>, path: String, offset: Option<usize>) -> Tool
 }
 
 #[tauri::command(async)]
-fn write_file(shared: State<Shared>, path: String, content: String) -> ToolResult {
-    fs_tools::write_file(&shared.get(), &path, &content)
+fn write_file(shared: State<Shared>, log: State<ChangeLog>, path: String, content: String) -> ToolResult {
+    log.add(fs_tools::write_file(&shared.get(), &log.backups, &path, &content)?);
+    Ok(format!("Wrote {} chars to {path}", content.chars().count()))
 }
 
 #[tauri::command(async)]
-fn move_file(shared: State<Shared>, log: State<MoveLog>, from: String, to: String) -> ToolResult {
-    let moved = fs_tools::move_file(&shared.get(), &from, &to)?;
-    log.0.lock().unwrap().push(moved);
+fn move_file(shared: State<Shared>, log: State<ChangeLog>, from: String, to: String) -> ToolResult {
+    log.add(fs_tools::move_file(&shared.get(), &from, &to)?);
     Ok(format!("Moved {from} -> {to}"))
 }
 
-// Undoes the last `count` moves. For the user's undo button; the model has no tool for it.
+// Undoes the last `count` changes. For the user's undo button; the model has no tool for it.
 #[tauri::command(async)]
-fn undo_moves(shared: State<Shared>, log: State<MoveLog>, count: usize) -> Vec<String> {
-    let mut log = log.0.lock().unwrap();
-    let start = log.len().saturating_sub(count);
-    fs_tools::undo_moves(&shared.get(), log.split_off(start))
+fn undo_changes(shared: State<Shared>, log: State<ChangeLog>, count: usize) -> Vec<String> {
+    let mut changes = log.changes.lock().unwrap();
+    let start = changes.len().saturating_sub(count);
+    fs_tools::undo(&shared.get(), changes.split_off(start))
 }
 
 #[tauri::command(async)]
-fn delete_file(shared: State<Shared>, path: String) -> ToolResult {
-    fs_tools::delete_file(&shared.get(), &path)
+fn delete_file(shared: State<Shared>, log: State<ChangeLog>, path: String) -> ToolResult {
+    log.add(fs_tools::delete_file(&shared.get(), &log.backups, &path)?);
+    Ok(format!("Moved {path} to the Trash"))
 }
 
 #[tauri::command(async)]
@@ -282,13 +294,15 @@ fn main() {
             let mut folders = vec![Folder { path: workspace.canonicalize()?, writable: true }];
             folders.extend(load_folders(app.handle(), &home));
             app.manage(Shared(Mutex::new(Access { home, folders })));
+            let backups = app.path().app_data_dir()?.join("backups");
+            let _ = std::fs::remove_dir_all(&backups);
+            app.manage(ChangeLog { changes: Mutex::new(Vec::new()), backups });
             Ok(())
         })
         .manage(Cancel(tokio::sync::Notify::new()))
-        .manage(MoveLog(Mutex::new(Vec::new())))
         .manage(ApiKey(Mutex::new(initial_key())))
         .invoke_handler(tauri::generate_handler![
-            list_dir, read_file, write_file, move_file, undo_moves, delete_file, file_exists,
+            list_dir, read_file, write_file, move_file, undo_changes, delete_file, file_exists,
             list_folders, add_folder, set_folder_writable, remove_folder,
             list_chats, read_chat, append_chat, delete_chat, has_key, set_key, complete, cancel_request
         ])

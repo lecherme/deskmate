@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::access::{Access, Need};
+use crate::trash::to_trash;
 
 // Keep in sync with src/tools/fs-specs.ts.
 const MAX_LINES: usize = 400;
@@ -107,25 +108,70 @@ pub fn read_file(access: &Access, path: &str, offset: Option<usize>) -> ToolResu
     Ok(out)
 }
 
-pub fn write_file(access: &Access, path: &str, content: &str) -> ToolResult {
+// What it takes to undo one change.
+#[derive(Debug)]
+pub enum Change {
+    // `created`: folders the change had to create, deepest first.
+    Moved { from: String, to: String, created: Vec<PathBuf> },
+    // `backup` is the version it replaced, if there was one.
+    Written { path: String, content: String, backup: Option<PathBuf>, created: Vec<PathBuf> },
+    Deleted { path: String, backup: PathBuf },
+}
+
+// Keeps a copy in `backups`, then moves the file to the trash. The copy is for the undo
+// button: macOS may not let an app read files back out of the trash.
+fn discard(file: &Path, backups: &Path) -> Result<PathBuf, ToolError> {
+    fs::create_dir_all(backups)?;
+    let backup = (0..).map(|n| backups.join(n.to_string())).find(|p| !present(p)).unwrap();
+    // A hard link is instant even for huge files, but only works on the same disk.
+    if fs::hard_link(file, &backup).is_err() {
+        fs::copy(file, &backup)?;
+    }
+    if let Err(e) = to_trash(file) {
+        let _ = fs::remove_file(&backup);
+        return Err(ToolError {
+            code: "TRASH_FAILED",
+            message: format!("Could not move it to the Trash, so nothing was changed: {e}"),
+            hint: Some("Don't retry. Tell the user."),
+        });
+    }
+    Ok(backup)
+}
+
+fn restore(backup: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(backup, to).or_else(|_| fs::copy(backup, to).and_then(|_| fs::remove_file(backup)))
+}
+
+fn missing_parents(file: &Path) -> Vec<PathBuf> {
+    file.ancestors().skip(1).take_while(|p| !present(p)).map(Path::to_path_buf).collect()
+}
+
+pub fn write_file(access: &Access, backups: &Path, path: &str, content: &str) -> Result<Change, ToolError> {
     let file = access.resolve(path, Need::Write)?;
+    // Writing to a link replaces the file it leads to, which resolve() has checked too.
+    let file = file.canonicalize().unwrap_or(file);
+    if file.is_dir() {
+        return Err(err("IS_DIRECTORY", format!("{path} is a folder"), "Include the file name."));
+    }
+    let created = missing_parents(&file);
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(file, content)?;
-    Ok(format!("Wrote {} chars to {path}", content.chars().count()))
+    let old = fs::metadata(&file).ok();
+    let backup = if old.is_some() { Some(discard(&file, backups)?) } else { None };
+    if let Err(e) = fs::write(&file, content) {
+        if let Some(b) = &backup {
+            restore(b, &file)?;
+        }
+        return Err(e.into());
+    }
+    if let Some(old) = old {
+        let _ = fs::set_permissions(&file, old.permissions());
+    }
+    Ok(Change::Written { path: path.into(), content: content.into(), backup, created })
 }
 
-// What it takes to undo a move.
-#[derive(Debug)]
-pub struct Moved {
-    from: String,
-    to: String,
-    // Folders this move had to create, deepest first.
-    created: Vec<PathBuf>,
-}
-
-pub fn move_file(access: &Access, from: &str, to: &str) -> Result<Moved, ToolError> {
+pub fn move_file(access: &Access, from: &str, to: &str) -> Result<Change, ToolError> {
     let src = access.resolve(from, Need::Write)?;
     let dst = access.resolve(to, Need::Write)?;
     if access.holds_shared_folder(&src) {
@@ -137,30 +183,15 @@ pub fn move_file(access: &Access, from: &str, to: &str) -> Result<Moved, ToolErr
     if present(&dst) {
         return Err(err("ALREADY_EXISTS", format!("{to} already exists"), "Pick another name, or include the file name if 'to' is a folder."));
     }
-    let created: Vec<PathBuf> = dst.ancestors().skip(1).take_while(|p| !present(p)).map(Path::to_path_buf).collect();
+    let created = missing_parents(&dst);
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::rename(src, dst)?;
-    Ok(Moved { from: from.into(), to: to.into(), created })
+    Ok(Change::Moved { from: from.into(), to: to.into(), created })
 }
 
-// Puts files back, newest move first, and returns the paths that couldn't be restored.
-pub fn undo_moves(access: &Access, moves: Vec<Moved>) -> Vec<String> {
-    let mut failed = Vec::new();
-    for m in moves.into_iter().rev() {
-        if move_file(access, &m.to, &m.from).is_err() {
-            failed.push(m.to);
-        }
-        for dir in m.created {
-            // Only removes empty folders; anything put there since stays.
-            let _ = fs::remove_dir(dir);
-        }
-    }
-    failed
-}
-
-pub fn delete_file(access: &Access, path: &str) -> ToolResult {
+pub fn delete_file(access: &Access, backups: &Path, path: &str) -> Result<Change, ToolError> {
     let file = access.resolve(path, Need::Write)?;
     let Ok(meta) = fs::symlink_metadata(&file) else {
         return Err(err("NOT_FOUND", format!("No file at {path}"), "Check the name with list_dir."));
@@ -168,8 +199,60 @@ pub fn delete_file(access: &Access, path: &str) -> ToolResult {
     if meta.is_dir() {
         return Err(err("IS_DIRECTORY", format!("{path} is a folder"), "Only files can be deleted."));
     }
-    fs::remove_file(file)?;
-    Ok(format!("Deleted {path}"))
+    Ok(Change::Deleted { path: path.into(), backup: discard(&file, backups)? })
+}
+
+// Undoes changes, newest first, and returns the paths that couldn't be restored.
+// It never overwrites: a file the user has edited or replaced since then stays as it is.
+pub fn undo(access: &Access, changes: Vec<Change>) -> Vec<String> {
+    let mut failed = Vec::new();
+    for change in changes.into_iter().rev() {
+        let (path, ok, created) = match change {
+            Change::Moved { from, to, created } => {
+                let ok = move_file(access, &to, &from).is_ok();
+                (to, ok, created)
+            }
+            Change::Written { path, content, backup, created } => {
+                let ok = undo_write(access, &path, &content, backup.as_deref()).is_ok();
+                (path, ok, created)
+            }
+            Change::Deleted { path, backup } => {
+                let ok = undo_delete(access, &path, &backup).is_ok();
+                (path, ok, Vec::new())
+            }
+        };
+        if !ok {
+            failed.push(path);
+        }
+        for dir in created {
+            // Only removes empty folders; anything put there since stays.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    failed
+}
+
+fn undo_write(access: &Access, path: &str, content: &str, backup: Option<&Path>) -> Result<(), ToolError> {
+    let file = access.resolve(path, Need::Write)?.canonicalize()?;
+    if fs::read(&file)? != content.as_bytes() {
+        return Err(ToolError { code: "CHANGED", message: format!("{path} was changed since"), hint: None });
+    }
+    to_trash(&file).map_err(|message| ToolError { code: "TRASH_FAILED", message, hint: None })?;
+    if let Some(backup) = backup {
+        restore(backup, &file)?;
+    }
+    Ok(())
+}
+
+fn undo_delete(access: &Access, path: &str, backup: &Path) -> Result<(), ToolError> {
+    let file = access.resolve(path, Need::Write)?;
+    if present(&file) {
+        return Err(ToolError { code: "ALREADY_EXISTS", message: format!("{path} already exists"), hint: None });
+    }
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(restore(backup, &file)?)
 }
 
 #[cfg(test)]
@@ -194,6 +277,10 @@ mod tests {
             fs::write(ws.join("a.txt"), "A").unwrap();
             let a = Access { home: base.clone(), folders: vec![Folder { path: ws.clone(), writable: true }] };
             Fixture { base, ws, a }
+        }
+
+        fn bak(&self) -> PathBuf {
+            self.base.join("backups")
         }
     }
 
@@ -225,8 +312,8 @@ mod tests {
         symlink(&f.base, f.ws.join("link")).unwrap();
         symlink(f.base.join("new.txt"), f.ws.join("dangling")).unwrap();
         assert_eq!(code(read_file(&f.a, "link/secret.txt", None)), "NOT_ALLOWED");
-        assert_eq!(code(write_file(&f.a, "link/x.txt", "x")), "NOT_ALLOWED");
-        assert_eq!(code(write_file(&f.a, "dangling", "x")), "NOT_ALLOWED");
+        assert_eq!(code(write_file(&f.a, &f.bak(), "link/x.txt", "x")), "NOT_ALLOWED");
+        assert_eq!(code(write_file(&f.a, &f.bak(), "dangling", "x")), "NOT_ALLOWED");
         assert!(!f.base.join("new.txt").exists());
     }
 
@@ -236,7 +323,7 @@ mod tests {
         assert_eq!(list_dir(&f.a, ".").unwrap(), "a.txt\ndocs/");
         assert_eq!(list_dir(&f.a, "docs").unwrap(), "(empty)");
         assert_eq!(code(list_dir(&f.a, "nope")), "NOT_FOUND");
-        write_file(&f.a, "docs/sub/b.md", "你好").unwrap();
+        write_file(&f.a, &f.bak(), "docs/sub/b.md", "你好").unwrap();
         assert_eq!(read_file(&f.a, "docs/sub/b.md", None).unwrap(), "你好");
         assert_eq!(code(read_file(&f.a, "docs", None)), "IS_DIRECTORY");
         assert_eq!(code(read_file(&f.a, "nope", None)), "NOT_FOUND");
@@ -270,10 +357,10 @@ mod tests {
         assert_eq!(fs::read_to_string(f.ws.join("archive/2026/a.txt")).unwrap(), "A");
         assert!(!f.ws.join("a.txt").exists());
 
-        assert_eq!(code(delete_file(&f.a, "docs")), "IS_DIRECTORY");
-        assert_eq!(code(delete_file(&f.a, "../secret.txt")), "NOT_ALLOWED");
-        delete_file(&f.a, "b.txt").unwrap();
-        assert_eq!(code(delete_file(&f.a, "b.txt")), "NOT_FOUND");
+        assert_eq!(code(delete_file(&f.a, &f.bak(), "docs")), "IS_DIRECTORY");
+        assert_eq!(code(delete_file(&f.a, &f.bak(), "../secret.txt")), "NOT_ALLOWED");
+        delete_file(&f.a, &f.bak(), "b.txt").unwrap();
+        assert_eq!(code(delete_file(&f.a, &f.bak(), "b.txt")), "NOT_FOUND");
     }
 
     #[test]
@@ -285,9 +372,48 @@ mod tests {
             move_file(&f.a, "b.txt", "x/b.txt").unwrap(),
             move_file(&f.a, "x/b.txt", "docs/c.txt").unwrap(),
         ];
-        assert!(undo_moves(&f.a, moves).is_empty());
+        assert!(undo(&f.a, moves).is_empty());
         assert_eq!(list_dir(&f.a, ".").unwrap(), "a.txt\nb.txt\ndocs/");
         assert_eq!(fs::read_to_string(f.ws.join("b.txt")).unwrap(), "B");
+    }
+
+    #[test]
+    fn undo_restores_deleted_and_overwritten_files() {
+        let f = Fixture::new("undo-content");
+        let read = |p: &str| fs::read_to_string(f.ws.join(p)).unwrap();
+        fs::write(f.ws.join("b.txt"), "B").unwrap();
+        let changes = vec![
+            write_file(&f.a, &f.bak(), "a.txt", "second").unwrap(),
+            write_file(&f.a, &f.bak(), "a.txt", "third").unwrap(),
+            delete_file(&f.a, &f.bak(), "b.txt").unwrap(),
+            move_file(&f.a, "a.txt", "b.txt").unwrap(),
+            write_file(&f.a, &f.bak(), "new/n.txt", "N").unwrap(),
+        ];
+        assert_eq!((read("b.txt"), read("new/n.txt")), ("third".into(), "N".into()));
+        assert!(undo(&f.a, changes).is_empty());
+        assert_eq!((read("a.txt"), read("b.txt")), ("A".into(), "B".into()));
+        assert_eq!(list_dir(&f.a, ".").unwrap(), "a.txt\nb.txt\ndocs/");
+    }
+
+    #[test]
+    fn undo_keeps_what_the_user_changed_since() {
+        let f = Fixture::new("undo-edited");
+        let changes = vec![
+            delete_file(&f.a, &f.bak(), "a.txt").unwrap(),
+            write_file(&f.a, &f.bak(), "b.txt", "draft").unwrap(),
+        ];
+        fs::write(f.ws.join("a.txt"), "mine").unwrap();
+        fs::write(f.ws.join("b.txt"), "draft, edited").unwrap();
+        assert_eq!(undo(&f.a, changes), ["b.txt", "a.txt"]);
+        assert_eq!(fs::read_to_string(f.ws.join("a.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(f.ws.join("b.txt")).unwrap(), "draft, edited");
+    }
+
+    #[test]
+    fn writing_never_replaces_a_folder() {
+        let f = Fixture::new("write-dir");
+        assert_eq!(code(write_file(&f.a, &f.bak(), "docs", "x")), "IS_DIRECTORY");
+        assert!(f.ws.join("docs").is_dir());
     }
 
     #[test]
@@ -296,7 +422,7 @@ mod tests {
         fs::write(f.ws.join("b.txt"), "B").unwrap();
         let moves = vec![move_file(&f.a, "a.txt", "x/a.txt").unwrap(), move_file(&f.a, "b.txt", "x/b.txt").unwrap()];
         fs::write(f.ws.join("a.txt"), "new").unwrap();
-        assert_eq!(undo_moves(&f.a, moves), ["x/a.txt"]);
+        assert_eq!(undo(&f.a, moves), ["x/a.txt"]);
         assert_eq!(fs::read_to_string(f.ws.join("a.txt")).unwrap(), "new");
         assert_eq!(fs::read_to_string(f.ws.join("x/a.txt")).unwrap(), "A");
         assert!(f.ws.join("b.txt").exists());
@@ -314,8 +440,8 @@ mod tests {
         f.a.folders.push(Folder { path: desk.clone(), writable: false });
         assert_eq!(read_file(&f.a, &full, None).unwrap(), "D");
         assert_eq!(read_file(&f.a, "~/Desktop/d.txt", None).unwrap(), "D");
-        assert_eq!(code(write_file(&f.a, &full, "x")), "READ_ONLY");
-        assert_eq!(code(delete_file(&f.a, &full)), "READ_ONLY");
+        assert_eq!(code(write_file(&f.a, &f.bak(), &full, "x")), "READ_ONLY");
+        assert_eq!(code(delete_file(&f.a, &f.bak(), &full)), "READ_ONLY");
         assert_eq!(code(move_file(&f.a, &full, "d.txt")), "READ_ONLY");
         assert_eq!(code(move_file(&f.a, "a.txt", "~/Desktop/a.txt")), "READ_ONLY");
         assert_eq!(code(read_file(&f.a, "~/secret.txt", None)), "NOT_ALLOWED");
@@ -323,7 +449,7 @@ mod tests {
         // The innermost shared folder decides, and can't be moved away with its parent.
         f.a.folders[1].writable = true;
         f.a.folders.push(Folder { path: desk.join("work"), writable: false });
-        assert_eq!(code(write_file(&f.a, "~/Desktop/work/x.txt", "x")), "READ_ONLY");
+        assert_eq!(code(write_file(&f.a, &f.bak(), "~/Desktop/work/x.txt", "x")), "READ_ONLY");
         assert_eq!(code(move_file(&f.a, "~/Desktop/work", "w")), "READ_ONLY");
         assert_eq!(code(move_file(&f.a, "~/Desktop", "w")), "INVALID");
         move_file(&f.a, "~/Desktop/d.txt", "d.txt").unwrap();
@@ -335,7 +461,7 @@ mod tests {
         fs::write(f.ws.join(".env.local"), "KEY=1").unwrap();
         assert_eq!(list_dir(&f.a, ".").unwrap(), "a.txt\ndocs/");
         assert_eq!(code(read_file(&f.a, ".env.local", None)), "HIDDEN");
-        assert_eq!(code(write_file(&f.a, ".git/config", "x")), "HIDDEN");
+        assert_eq!(code(write_file(&f.a, &f.bak(), ".git/config", "x")), "HIDDEN");
         assert_eq!(code(move_file(&f.a, ".env.local", "env.txt")), "HIDDEN");
         #[cfg(unix)]
         {

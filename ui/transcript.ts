@@ -43,13 +43,16 @@ function detailOf(name: string, result: { content: string; is_error?: boolean })
   return name === "list_dir" || name === "read_file" ? result.content : "";
 }
 
-// Adds one message to the entries and returns how many files it reports as moved.
+// Rust logs one undoable change for each successful call of these.
+const CHANGES = new Set(["write_file", "move_file", "delete_file"]);
+
+// Adds one message to the entries and returns how many changes it reports, which the undo button covers.
 export function show(entries: Entry[], m: Message, folders: Folder[]): number {
   if (typeof m.content === "string") {
     if (m.role === "user") entries.push({ kind: "user", text: stripNotes(m.content) });
     return 0;
   }
-  let moved = 0;
+  let changed = 0;
   for (const b of m.content) {
     if (b.type === "text" && m.role === "assistant") {
       const text = (b as TextBlock).text.trim();
@@ -64,8 +67,8 @@ export function show(entries: Entry[], m: Message, folders: Folder[]): number {
       const code = result.is_error ? JSON.parse(result.content).error.code : "";
       step.state = !code ? "ok" : code === "DENIED" ? "denied" : code === "STOPPED" ? "stopped" : code === "PLAN_MODE" ? "planned" : "failed";
       step.detail = step.state === "ok" || step.state === "failed" ? detailOf(step.name, result) : "";
-      if (step.name === "move_file" && step.state === "ok") moved++;
+      if (CHANGES.has(step.name) && step.state === "ok") changed++;
     }
   }
-  return moved;
+  return changed;
 }
