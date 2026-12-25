@@ -439,6 +439,7 @@ onMounted(async () => {
   --color-primary-pressed: var(--green-800);
   --color-on-primary: var(--grey-0);
   --color-error: #b3372a;
+  --color-stop: var(--grey-500);
   --shadow: 0 1px 2px rgb(27 60 50 / 0.06), 0 8px 24px rgb(27 60 50 / 0.1);
 }
 @media (prefers-color-scheme: dark) {
@@ -454,6 +455,7 @@ onMounted(async () => {
     --color-primary-pressed: var(--green-300);
     --color-on-primary: #10201b;
     --color-error: #f0948a;
+    --color-stop: var(--color-text);
     --shadow: 0 8px 24px rgb(8 18 14 / 0.4);
   }
 }
@@ -515,10 +517,10 @@ button.primary { background: var(--color-primary); color: var(--color-on-primary
 button.primary:hover { background: var(--color-primary-hover); }
 button.primary:active { background: var(--color-primary-pressed); }
 button.round { flex: none; align-self: center; display: grid; place-items: center; width: 38px; height: 38px; padding: 0; border-radius: 50%; }
-button.stop { background: var(--color-text); }
+button.stop { background: var(--color-stop); }
 button.stop::after { content: ""; width: 12px; height: 12px; border-radius: 3px; background: var(--color-bg); }
 button.stop:hover { box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-error) 20%, transparent); }
-button.stop:active { background: color-mix(in srgb, var(--color-text) 70%, var(--color-bg)); }
+button.stop:active { background: color-mix(in srgb, var(--color-stop) 70%, var(--color-bg)); }
 button.quiet { background: transparent; color: var(--color-text-secondary); }
 button.quiet:hover { background: var(--color-hover); color: var(--color-text); }
 button.toggle { flex: none; }
