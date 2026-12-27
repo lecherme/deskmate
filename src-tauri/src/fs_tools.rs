@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::access::{Access, Need};
 use crate::file_kind::kind_of;
@@ -147,90 +147,164 @@ pub fn read_file(access: &Access, path: &str, offset: Option<usize>) -> ToolResu
     Ok(out)
 }
 
-// What it takes to undo one change.
-#[derive(Debug)]
+// One change to a file: planned first, so it can be written down before anything is touched,
+// then performed, and maybe undone. undo_log.rs keeps them. Paths the model gave are kept for
+// messages; the others are the real ones.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Change {
-    // `created`: folders the change had to create, deepest first.
-    Moved { from: String, to: String, created: Vec<PathBuf> },
-    // `backup` is the version it replaced, if there was one.
-    Written { path: String, content: String, backup: Option<PathBuf>, created: Vec<PathBuf> },
-    Deleted { path: String, backup: PathBuf },
+    // `created`: folders the change has to create, deepest first.
+    Moved { from: String, to: String, src: PathBuf, dst: PathBuf, mark: String, created: Vec<PathBuf> },
+    // `old` is the version it replaces, if there is one. The new one is prepared in `temp`.
+    Written { path: String, file: PathBuf, content: String, temp: PathBuf, old: Option<Old>, created: Vec<PathBuf> },
+    Deleted { path: String, file: PathBuf, old: Old },
 }
 
-// Keeps a copy in `backups`, then moves the file to the trash. The copy is for the undo
-// button: macOS may not let an app read files back out of the trash.
-fn discard(file: &Path, backups: &Path) -> Result<PathBuf, ToolError> {
-    fs::create_dir_all(backups)?;
-    let backup = (0..).map(|n| backups.join(n.to_string())).find(|p| !present(p)).unwrap();
-    // A hard link is instant even for huge files, but only works on the same disk.
-    if fs::hard_link(file, &backup).is_err() {
-        fs::copy(file, &backup)?;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Old {
+    mark: String,
+    len: u64,
+    pub backup: PathBuf,
+}
+
+// How far a change got, judged by what is on the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Found {
+    Done,
+    // The old version is gone, but the new one isn't there yet.
+    Half,
+    NotDone,
+    // Someone else changed something, so there is no telling.
+    Unsure,
+}
+
+// Tells files apart across restarts. Unlike file_id it leaves out the disk's number, which may change.
+fn mark(p: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(p).ok()?;
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let number = meta.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    Some(format!("{number} {} {modified}", meta.len()))
+}
+
+// Lets tests kill the process at a chosen step.
+#[cfg(test)]
+pub fn step(name: &str) {
+    if std::env::var("CRASH_AT").is_ok_and(|at| at == name) && std::env::var("CRASH_OFF").is_err() {
+        std::process::abort();
     }
+}
+#[cfg(not(test))]
+pub fn step(_: &str) {}
+
+fn old_version(file: &Path, backups: &Path) -> Result<Old, ToolError> {
+    let gone = || ToolError { code: "NOT_FOUND", message: format!("{} is gone", file.display()), hint: None };
+    let backup = (0..).map(|n| backups.join(n.to_string())).find(|p| !present(p)).unwrap();
+    Ok(Old { mark: mark(file).ok_or_else(gone)?, len: fs::symlink_metadata(file)?.len(), backup })
+}
+
+impl Old {
+    fn saved(&self) -> bool {
+        fs::symlink_metadata(&self.backup).is_ok_and(|m| m.len() == self.len)
+    }
+}
+
+// Keeps a copy as `old.backup`, then moves the file to the trash. The copy is for the undo
+// button: macOS may not let an app read files back out of the trash.
+fn discard(file: &Path, old: &Old) -> Result<(), ToolError> {
+    let backup = &old.backup;
+    fs::create_dir_all(backup.parent().unwrap())?;
+    // A hard link is instant even for huge files, but only works on the same disk.
+    if fs::hard_link(file, backup).is_err() {
+        copy_safely(file, backup)?;
+    }
+    step("backed-up");
     if let Err(e) = to_trash(file) {
-        let _ = fs::remove_file(&backup);
+        let _ = fs::remove_file(backup);
         return Err(ToolError {
             code: "TRASH_FAILED",
             message: format!("Could not move it to the Trash, so nothing was changed: {e}"),
             hint: Some("Don't retry. Tell the user."),
         });
     }
-    Ok(backup)
+    step("trashed");
+    Ok(())
+}
+
+// Returns once the copy is really on the disk.
+fn copy_safely(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::copy(from, to)?;
+    fs::File::open(to)?.sync_all()
+}
+
+// Moves a file into an empty place on the same disk. Linking fails if something is there by now;
+// a plain rename would overwrite it, so that is only for disks without links.
+fn place(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Err(e) = fs::hard_link(from, to) {
+        if present(to) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        return fs::rename(from, to).map_err(|_| e);
+    }
+    step("linked");
+    fs::remove_file(from)
+}
+
+fn restore_temp(backup: &Path, to: &Path) -> PathBuf {
+    to.with_file_name(format!(".deskmate-restore-{}.tmp", backup.file_name().unwrap().to_string_lossy()))
 }
 
 fn restore(backup: &Path, to: &Path) -> std::io::Result<()> {
-    fs::rename(backup, to).or_else(|_| fs::copy(backup, to).and_then(|_| fs::remove_file(backup)))
+    if place(backup, to).is_ok() {
+        return Ok(());
+    }
+    if present(to) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    // The backup is on another disk.
+    let temp = restore_temp(backup, to);
+    copy_safely(backup, &temp).and_then(|_| place(&temp, to)).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })?;
+    fs::remove_file(backup)
 }
 
 fn missing_parents(file: &Path) -> Vec<PathBuf> {
     file.ancestors().skip(1).take_while(|p| !present(p)).map(Path::to_path_buf).collect()
 }
 
-pub fn write_file(access: &Access, backups: &Path, path: &str, content: &str) -> Result<Change, ToolError> {
+pub fn plan_write(access: &Access, backups: &Path, path: &str, content: &str) -> Result<Change, ToolError> {
     let file = access.resolve(path, Need::Write)?;
     // Writing to a link replaces the file it leads to, which resolve() has checked too.
     let file = file.canonicalize().unwrap_or(file);
     if file.is_dir() {
         return Err(err("IS_DIRECTORY", format!("{path} is a folder"), "Include the file name."));
     }
+    let old = if present(&file) { Some(old_version(&file, backups)?) } else { None };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let temp = file.with_file_name(format!(".deskmate-{}-{now}.tmp", std::process::id()));
     let created = missing_parents(&file);
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let old = fs::metadata(&file).ok();
-    let backup = if old.is_some() { Some(discard(&file, backups)?) } else { None };
-    if let Err(e) = fs::write(&file, content) {
-        if let Some(b) = &backup {
-            restore(b, &file)?;
-        }
-        return Err(e.into());
-    }
-    if let Some(old) = old {
-        let _ = fs::set_permissions(&file, old.permissions());
-    }
-    Ok(Change::Written { path: path.into(), content: content.into(), backup, created })
+    Ok(Change::Written { path: path.into(), file, content: content.into(), temp, old, created })
 }
 
-pub fn move_file(access: &Access, from: &str, to: &str) -> Result<Change, ToolError> {
+pub fn plan_move(access: &Access, from: &str, to: &str) -> Result<Change, ToolError> {
     let src = access.resolve(from, Need::Write)?;
     let dst = access.resolve(to, Need::Write)?;
     if access.holds_shared_folder(&src) {
         return Err(ToolError { code: "INVALID", message: "Cannot move a shared folder itself".into(), hint: None });
     }
-    if !present(&src) {
+    let Some(mark) = mark(&src) else {
         return Err(err("NOT_FOUND", format!("No file at {from}"), "Check the name with list_dir."));
-    }
+    };
     if present(&dst) {
         return Err(err("ALREADY_EXISTS", format!("{to} already exists"), "Pick another name, or include the file name if 'to' is a folder."));
     }
     let created = missing_parents(&dst);
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::rename(src, dst)?;
-    Ok(Change::Moved { from: from.into(), to: to.into(), created })
+    Ok(Change::Moved { from: from.into(), to: to.into(), src, dst, mark, created })
 }
 
-pub fn delete_file(access: &Access, backups: &Path, path: &str) -> Result<Change, ToolError> {
+pub fn plan_delete(access: &Access, backups: &Path, path: &str) -> Result<Change, ToolError> {
     let file = access.resolve(path, Need::Write)?;
     let Ok(meta) = fs::symlink_metadata(&file) else {
         return Err(err("NOT_FOUND", format!("No file at {path}"), "Check the name with list_dir."));
@@ -238,66 +312,201 @@ pub fn delete_file(access: &Access, backups: &Path, path: &str) -> Result<Change
     if meta.is_dir() {
         return Err(err("IS_DIRECTORY", format!("{path} is a folder"), "Only files can be deleted."));
     }
-    Ok(Change::Deleted { path: path.into(), backup: discard(&file, backups)? })
+    let old = old_version(&file, backups)?;
+    Ok(Change::Deleted { path: path.into(), file, old })
 }
 
-// Undoes changes, newest first, and returns the paths that couldn't be restored.
-// It never overwrites: a file the user has edited or replaced since then stays as it is.
-pub fn undo(access: &Access, changes: Vec<Change>) -> Vec<String> {
-    let mut failed = Vec::new();
-    for change in changes.into_iter().rev() {
-        let (path, ok, created) = match change {
-            Change::Moved { from, to, created } => {
-                let ok = move_file(access, &to, &from).is_ok();
-                (to, ok, created)
-            }
-            Change::Written { path, content, backup, created } => {
-                let ok = undo_write(access, &path, &content, backup.as_deref()).is_ok();
-                (path, ok, created)
-            }
-            Change::Deleted { path, backup } => {
-                let ok = undo_delete(access, &path, &backup).is_ok();
-                (path, ok, Vec::new())
-            }
-        };
-        if !ok {
-            failed.push(path);
-        }
-        for dir in created {
-            // Only removes empty folders; anything put there since stays.
-            let _ = fs::remove_dir(dir);
-        }
+fn write(file: &Path, content: &str, temp: &Path, old: Option<&Old>) -> Result<(), ToolError> {
+    use std::io::Write;
+    let mut f = fs::File::create_new(temp)?;
+    f.write_all(content.as_bytes())?;
+    if old.is_some() {
+        f.set_permissions(fs::metadata(file)?.permissions())?;
     }
-    failed
-}
-
-fn undo_write(access: &Access, path: &str, content: &str, backup: Option<&Path>) -> Result<(), ToolError> {
-    let file = access.resolve(path, Need::Write)?.canonicalize()?;
-    if fs::read(&file)? != content.as_bytes() {
-        return Err(ToolError { code: "CHANGED", message: format!("{path} was changed since"), hint: None });
+    f.sync_all()?;
+    step("temp");
+    if let Some(old) = old {
+        discard(file, old)?;
     }
-    to_trash(&file).map_err(|message| ToolError { code: "TRASH_FAILED", message, hint: None })?;
-    if let Some(backup) = backup {
-        restore(backup, &file)?;
+    if let Err(e) = place(temp, file) {
+        if let Some(old) = old {
+            restore(&old.backup, file)?;
+        }
+        return Err(e.into());
     }
     Ok(())
 }
 
-fn undo_delete(access: &Access, path: &str, backup: &Path) -> Result<(), ToolError> {
-    let file = access.resolve(path, Need::Write)?;
-    if present(&file) {
-        return Err(ToolError { code: "ALREADY_EXISTS", message: format!("{path} already exists"), hint: None });
+impl Change {
+    pub fn perform(&self) -> Result<(), ToolError> {
+        match self {
+            Change::Moved { src, dst, .. } => {
+                fs::create_dir_all(dst.parent().unwrap())?;
+                step("folders");
+                Ok(fs::rename(src, dst)?)
+            }
+            Change::Written { file, content, temp, old, .. } => {
+                fs::create_dir_all(file.parent().unwrap())?;
+                write(file, content, temp, old.as_ref()).inspect_err(|_| self.clean_up())
+            }
+            Change::Deleted { file, old, .. } => discard(file, old),
+        }
     }
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)?;
+
+    // What the user knows it by.
+    pub fn name(&self) -> &str {
+        match self {
+            Change::Moved { to: path, .. } | Change::Written { path, .. } | Change::Deleted { path, .. } => path,
+        }
     }
-    Ok(restore(backup, &file)?)
+
+    pub fn backup(&self) -> Option<&Path> {
+        self.old().map(|old| old.backup.as_path())
+    }
+
+    fn old(&self) -> Option<&Old> {
+        match self {
+            Change::Moved { .. } => None,
+            Change::Written { old, .. } => old.as_ref(),
+            Change::Deleted { old, .. } => Some(old),
+        }
+    }
+
+    fn places(&self) -> Vec<&Path> {
+        match self {
+            Change::Moved { src, dst, .. } => vec![src, dst],
+            Change::Written { file, .. } | Change::Deleted { file, .. } => vec![file],
+        }
+    }
+
+    // Do both concern the same file, or a folder and something in it?
+    pub fn overlaps(&self, other: &Change) -> bool {
+        self.places().iter().any(|a| other.places().iter().any(|b| a.starts_with(b) || b.starts_with(a)))
+    }
+
+    // Removes our own unfinished files. They have names nobody else uses.
+    pub fn clean_up(&self) {
+        if let Change::Written { temp, .. } = self {
+            let _ = fs::remove_file(temp);
+        }
+        if let (Some(old), Some(file)) = (self.old(), self.places().first()) {
+            let _ = fs::remove_file(restore_temp(&old.backup, file));
+        }
+    }
+
+    // Only removes empty folders; anything put there since stays.
+    pub fn remove_folders(&self) {
+        if let Change::Moved { created, .. } | Change::Written { created, .. } = self {
+            for dir in created {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+
+    // For a change that was started, but not noted as done.
+    pub fn look(&self) -> Found {
+        match self {
+            Change::Moved { src, dst, mark: m, .. } => match (mark(src), mark(dst)) {
+                (Some(s), None) if s == *m => Found::NotDone,
+                (None, Some(d)) if d == *m => Found::Done,
+                _ => Found::Unsure,
+            },
+            Change::Deleted { file, old, .. } => match mark(file) {
+                Some(now) if now == old.mark => Found::NotDone,
+                None if old.saved() => Found::Done,
+                _ => Found::Unsure,
+            },
+            Change::Written { file, content, old, .. } => match (mark(file), old) {
+                (None, None) => Found::NotDone,
+                (None, Some(old)) if old.saved() => Found::Half,
+                (Some(now), Some(old)) if now == old.mark => Found::NotDone,
+                (Some(_), old) if holds(file, content.as_bytes()) && old.as_ref().is_none_or(Old::saved) => Found::Done,
+                _ => Found::Unsure,
+            },
+        }
+    }
+
+    // The same for an undo. NotDone means the change is no longer in effect: the undo worked.
+    pub fn look_after_undo(&self) -> Found {
+        let (file, old) = match self {
+            Change::Moved { src, dst, .. } => {
+                return match (present(src), present(dst)) {
+                    (true, false) => Found::NotDone,
+                    (false, true) => Found::Done,
+                    _ => Found::Unsure,
+                }
+            }
+            Change::Written { file, content, old, .. } => {
+                if holds(file, content.as_bytes()) && old.as_ref().is_none_or(Old::saved) {
+                    return Found::Done;
+                }
+                (file, old.as_ref())
+            }
+            Change::Deleted { file, old, .. } => (file, Some(old)),
+        };
+        match (mark(file), old) {
+            (None, None) => Found::NotDone,
+            (None, Some(old)) if old.saved() => Found::Half,
+            // The backup goes away once the file is back.
+            (Some(now), Some(old)) if now == old.mark || !present(&old.backup) => Found::NotDone,
+            (Some(_), Some(old)) if fs::read(&old.backup).is_ok_and(|b| holds(file, &b)) => Found::NotDone,
+            _ => Found::Unsure,
+        }
+    }
+
+    // Undoes it. Never overwrites: a file the user has edited or replaced since then stays as it is.
+    // `half`: see Found::Half.
+    pub fn undo(&self, access: &Access, half: bool) -> Result<(), ToolError> {
+        let allowed = |p: &Path| access.resolve(&p.to_string_lossy(), Need::Write);
+        let result = match self {
+            Change::Moved { src, dst, .. } => {
+                plan_move(access, &dst.to_string_lossy(), &src.to_string_lossy()).and_then(|back| back.perform())
+            }
+            Change::Written { path, file, content, old, .. } => allowed(file).and_then(|file| {
+                if !half {
+                    if !holds(&file, content.as_bytes()) {
+                        return Err(ToolError { code: "CHANGED", message: format!("{path} was changed since"), hint: None });
+                    }
+                    to_trash(&file).map_err(|message| ToolError { code: "TRASH_FAILED", message, hint: None })?;
+                    step("undo-trashed");
+                }
+                Ok(old.as_ref().map_or(Ok(()), |old| restore(&old.backup, &file))?)
+            }),
+            Change::Deleted { file, old, .. } => allowed(file).and_then(|file| {
+                fs::create_dir_all(file.parent().unwrap())?;
+                Ok(restore(&old.backup, &file)?)
+            }),
+        };
+        self.remove_folders();
+        result
+    }
+}
+
+fn holds(file: &Path, content: &[u8]) -> bool {
+    // Compare sizes first, so a huge file isn't read for nothing.
+    fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() == content.len() as u64) && fs::read(file).is_ok_and(|b| b == content)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::access::Folder;
+
+    fn run(change: Result<Change, ToolError>) -> Result<Change, ToolError> {
+        change.and_then(|c| c.perform().map(|_| c))
+    }
+    fn write_file(a: &Access, backups: &Path, path: &str, content: &str) -> Result<Change, ToolError> {
+        run(plan_write(a, backups, path, content))
+    }
+    fn move_file(a: &Access, from: &str, to: &str) -> Result<Change, ToolError> {
+        run(plan_move(a, from, to))
+    }
+    fn delete_file(a: &Access, backups: &Path, path: &str) -> Result<Change, ToolError> {
+        run(plan_delete(a, backups, path))
+    }
+    fn undo(a: &Access, changes: Vec<Change>) -> Vec<String> {
+        changes.iter().rev().filter(|c| c.undo(a, false).is_err()).map(|c| c.name().to_string()).collect()
+    }
 
     // A workspace next to a file and a folder the agent must never reach.
     struct Fixture {

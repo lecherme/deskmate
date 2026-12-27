@@ -104,14 +104,31 @@ async function scrollDown() {
 
 async function undo(entry: Undo) {
   entry.done = true;
-  const failed = await invoke<string[]>("undo_changes", { count: entry.count });
-  undoNote = UNDO_NOTE;
-  const back = entry.count - failed.length;
-  const text = back ? `已撤销 ${back} 处改动。` : "没能还原。";
-  await add({ kind: "assistant", text });
-  await save({ type: "undo", text });
+  const { restored, failed, unsure } = await invoke<{ restored: number; failed: string[]; unsure: string[] }>("undo_task", { task: entry.task });
+  const text = restored ? `已撤销 ${restored} 处改动。` : "没能还原。";
+  if (entry.count) {
+    await add({ kind: "assistant", text });
+    if (entry.chat === chatId.value) {
+      undoNote = UNDO_NOTE;
+      await save({ type: "undo", text });
+    } else if (chats.value.some((c) => c.id === entry.chat)) {
+      // Offered on the start screen: the chat it belongs to learns of it when it is opened.
+      await saveRecord(entry.chat, { type: "undo", text }).catch(() => {});
+    }
+    if (unsure.length) await add({ kind: "notice", text: `这些说不准有没有做完，我没有动，请你看一下：\n${unsure.join("\n")}` });
+  }
   if (failed.length) await add({ kind: "notice", text: `这些没能还原，可能你后来改过，或原来的位置有了同名文件。删除和替换前的文件还在废纸篓里：\n${failed.join("\n")}` });
   await refreshFiles();
+}
+
+// After a restart, or when its chat is opened again, the last task can still be undone.
+async function offerUndo(chat?: string) {
+  const last = await invoke<{ task: number; chat: string; count: number; unsure: string[] } | null>("last_task");
+  if (!last || (chat && last.chat !== chat)) return;
+  if (last.unsure.length) {
+    await add({ kind: "notice", text: `上次没做完就停了。这些文件说不准有没有改好，我没有动，请你看一下：\n${last.unsure.join("\n")}` });
+  }
+  await add({ kind: "undo", task: last.task, chat: last.chat, count: last.count, done: false, earlier: true });
 }
 
 let saveFailed = false;
@@ -159,6 +176,7 @@ async function openChat(chat: ChatInfo) {
   for (const e of restored) if (e.kind === "step" && e.state === "waiting") e.state = "failed";
   entries.value = restored;
   history = repairHistory(messages);
+  await offerUndo(chat.id);
   await scrollDown();
 }
 
@@ -229,6 +247,7 @@ async function run(task: string, mode: Mode, note = "") {
   }
   stopper = new AbortController();
   let changed = 0;
+  const taskId = await invoke<number>("begin_task", { chat: chatId.value });
   const r = await runTask({
     task: text,
     history,
@@ -251,7 +270,7 @@ async function run(task: string, mode: Mode, note = "") {
     if (r.error?.startsWith("401")) await editKey("这个 key 用不了，可能填错了或已失效。请在下面换一个。");
     else await add({ kind: "notice", text: [STOPPED[r.status], r.error].filter(Boolean).join("\n") });
   }
-  if (changed) await add({ kind: "undo", count: changed, done: false });
+  if (changed) await add({ kind: "undo", task: taskId, chat: chatId.value, count: changed, done: false });
   planReady.value = mode === "plan" && r.status === "done";
   if (planReady.value) await scrollDown();
   // Whatever the model never got to see goes back into the box.
@@ -302,6 +321,7 @@ onMounted(async () => {
   hasKey.value = await invoke<boolean>("has_key");
   await refreshFiles();
   chats.value = await listChats();
+  await offerUndo();
 });
 </script>
 
@@ -316,7 +336,7 @@ onMounted(async () => {
     </header>
 
     <section ref="log" class="log" aria-live="polite">
-      <p v-if="!entries.length" class="muted">
+      <p v-if="entries.every((e) => e.kind === 'undo')" class="muted">
         {{ hasKey ? "告诉我要做什么，比如：把这些文件按类型整理好" : "先在下面粘贴 MiniMax key，才能开始。" }}
       </p>
       <template v-for="(e, i) in shown" :key="i">
@@ -328,7 +348,7 @@ onMounted(async () => {
           <pre v-if="e.detail">{{ e.detail }}</pre>
         </component>
         <button v-else-if="e.kind === 'undo'" v-show="e === undoable" type="button" class="undo" :disabled="busy" @click="undo(e)">
-          撤销这 {{ e.count }} 处改动
+          {{ !e.count ? "知道了" : e.earlier ? `撤销上次任务的 ${e.count} 处改动` : `撤销这 ${e.count} 处改动` }}
         </button>
         <div v-else-if="e.kind === 'user'" class="user-row"><div class="user">{{ e.text }}</div></div>
         <Markdown v-else-if="e.kind === 'assistant'" :text="e.text" />

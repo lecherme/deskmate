@@ -6,17 +6,19 @@ mod chats;
 mod file_kind;
 mod fs_tools;
 mod trash;
+mod undo_log;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use access::{can_share, Access, Folder};
-use fs_tools::{Change, ToolError, ToolResult};
+use fs_tools::{ToolError, ToolResult};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use undo_log::{Last, Log, Undone};
 
 // What the agent may touch. Only the commands below change it, and granting anything
 // takes a click in a system dialog, so neither the model nor the webview can do it alone.
@@ -28,18 +30,8 @@ impl Shared {
     }
 }
 
-// Changes the agent made since the app started, newest last. `backups` holds the files they
-// replaced or deleted; it is emptied at the next start, after which only the trash has them.
-struct ChangeLog {
-    changes: Mutex<Vec<Change>>,
-    backups: PathBuf,
-}
-
-impl ChangeLog {
-    fn add(&self, change: Change) {
-        self.changes.lock().unwrap().push(change);
-    }
-}
+// Every change the agent makes to files, so the user can undo it, also after a restart.
+struct Changes(Mutex<Log>);
 
 // The key in use. Starts from initial_key(); set_key() replaces it.
 struct ApiKey(Mutex<Option<String>>);
@@ -86,30 +78,40 @@ fn read_file(shared: State<Shared>, path: String, offset: Option<usize>) -> Tool
 }
 
 #[tauri::command(async)]
-fn write_file(shared: State<Shared>, log: State<ChangeLog>, path: String, content: String, approved: Option<String>) -> ToolResult {
+fn write_file(shared: State<Shared>, log: State<Changes>, path: String, content: String, approved: Option<String>) -> ToolResult {
     fs_tools::check_approved(&shared.get(), &path, approved.as_deref())?;
-    log.add(fs_tools::write_file(&shared.get(), &log.backups, &path, &content)?);
+    log.0.lock().unwrap().write(&shared.get(), &path, &content)?;
     Ok(format!("Wrote {} chars to {path}", content.chars().count()))
 }
 
 #[tauri::command(async)]
-fn move_file(shared: State<Shared>, log: State<ChangeLog>, from: String, to: String) -> ToolResult {
-    log.add(fs_tools::move_file(&shared.get(), &from, &to)?);
+fn move_file(shared: State<Shared>, log: State<Changes>, from: String, to: String) -> ToolResult {
+    log.0.lock().unwrap().move_file(&shared.get(), &from, &to)?;
     Ok(format!("Moved {from} -> {to}"))
 }
 
-// Undoes the last `count` changes. For the user's undo button; the model has no tool for it.
+// Called when the user sends something. Changes from now on belong to this task.
 #[tauri::command(async)]
-fn undo_changes(shared: State<Shared>, log: State<ChangeLog>, count: usize) -> Vec<String> {
-    let mut changes = log.changes.lock().unwrap();
-    let start = changes.len().saturating_sub(count);
-    fs_tools::undo(&shared.get(), changes.split_off(start))
+fn begin_task(log: State<Changes>, chat: String) -> u64 {
+    log.0.lock().unwrap().begin(&chat)
+}
+
+// The newest task that can be undone, if any. For the undo button after a restart.
+#[tauri::command(async)]
+fn last_task(log: State<Changes>) -> Option<Last> {
+    log.0.lock().unwrap().last()
+}
+
+// For the user's undo button; the model has no tool for it.
+#[tauri::command(async)]
+fn undo_task(shared: State<Shared>, log: State<Changes>, task: u64) -> Undone {
+    log.0.lock().unwrap().undo(&shared.get(), task)
 }
 
 #[tauri::command(async)]
-fn delete_file(shared: State<Shared>, log: State<ChangeLog>, path: String, approved: Option<String>) -> ToolResult {
+fn delete_file(shared: State<Shared>, log: State<Changes>, path: String, approved: Option<String>) -> ToolResult {
     fs_tools::check_approved(&shared.get(), &path, approved.as_deref())?;
-    log.add(fs_tools::delete_file(&shared.get(), &log.backups, &path)?);
+    log.0.lock().unwrap().delete(&shared.get(), &path)?;
     Ok(format!("Moved {path} to the Trash"))
 }
 
@@ -297,15 +299,13 @@ fn main() {
             let mut folders = vec![Folder { path: workspace.canonicalize()?, writable: true }];
             folders.extend(load_folders(app.handle(), &home));
             app.manage(Shared(Mutex::new(Access { home, folders })));
-            let backups = app.path().app_data_dir()?.join("backups");
-            let _ = std::fs::remove_dir_all(&backups);
-            app.manage(ChangeLog { changes: Mutex::new(Vec::new()), backups });
+            app.manage(Changes(Mutex::new(Log::open(&app.path().app_data_dir()?))));
             Ok(())
         })
         .manage(Cancel(tokio::sync::Notify::new()))
         .manage(ApiKey(Mutex::new(initial_key())))
         .invoke_handler(tauri::generate_handler![
-            list_dir, read_file, write_file, move_file, undo_changes, delete_file, file_id,
+            list_dir, read_file, write_file, move_file, begin_task, last_task, undo_task, delete_file, file_id,
             list_folders, add_folder, set_folder_writable, remove_folder,
             list_chats, read_chat, append_chat, delete_chat, has_key, set_key, complete, cancel_request
         ])

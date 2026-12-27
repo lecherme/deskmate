@@ -6,7 +6,8 @@ import { stripNotes, type Folder } from "./notes.js";
 
 export type State = "waiting" | "ok" | "failed" | "denied" | "stopped" | "planned" | "interrupted";
 type Step = { kind: "step"; id: string; name: string; label: string; state: State; detail: string };
-export type Undo = { kind: "undo"; count: number; done: boolean };
+// `task` is Rust's number for it, `chat` where it happened. `earlier`: from before this chat was opened.
+export type Undo = { kind: "undo"; task: number; chat: string; count: number; done: boolean; earlier?: boolean };
 export type Entry = { kind: "user" | "assistant" | "notice"; text: string } | Step | Undo;
 
 const base = (p: string) => p.split("/").pop() || p;
