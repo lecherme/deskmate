@@ -47,6 +47,31 @@ describe("runAgent", () => {
     expect(last.content).toEqual([{ type: "tool_result", tool_use_id: "t1", content: "hello" }]);
   });
 
+  it("hands each tool the file the user was asked about, as it was before earlier steps ran", async () => {
+    // One slot that holds a file; `swap` puts another one there.
+    let there: string | null = "junk";
+    const runs: unknown[] = [];
+    const spec = (name: string) => ({ name, description: "", input_schema: { type: "object" } }) as Tool["spec"];
+    const swap: Tool = { kind: "write", spec: spec("swap"), run: async () => ((there = "thesis"), "ok") };
+    const del: Tool = {
+      kind: "destructive", spec: spec("del"), snapshot: async () => there,
+      run: async (_input, _ctx, approved) => {
+        runs.push(approved);
+        if (approved !== there) throw new ToolError("CHANGED", "another file");
+        return "ok";
+      },
+    };
+    const { model, requests } = scripted([call("1", "swap", {}), call("2", "del", {})], [call("3", "del", {})], [text("done")]);
+    let asked = 0;
+    await runAgent({
+      model, tools: [swap, del], system: "s", task: "t", ctx: { workspace: "" },
+      approve: async (calls) => (asked++, calls.map(() => true)),
+    });
+    expect(runs).toEqual(["junk", "thesis"]);
+    expect(JSON.stringify(requests[1].messages.at(-1))).toContain("CHANGED");
+    expect(asked).toBe(2);
+  });
+
   it("continues from history without changing it", async () => {
     const workspace = await ws();
     const first = await runAgent({ model: scripted([text("hi")]).model, tools: [], system: "s", task: "a", ctx: { workspace } });

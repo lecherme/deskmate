@@ -117,7 +117,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
     // Cut off by the token limit: the last call's arguments may be incomplete, such as half a file.
     const cut = res.stopReason === "max_tokens" ? calls.find((c) => c === res.content.at(-1)) : undefined;
     const whole = calls.filter((c) => c !== cut);
-    const decided = inbox.length ? new Map<string, boolean>() : await askForAll(whole, byName, ctx, plan, opts.approve);
+    const decided = inbox.length ? new Map<string, Decision>() : await askForAll(whole, byName, ctx, plan, opts.approve);
     const results: ContentBlock[] = [];
     for (const call of calls) {
       const result = call === cut ? cutOff(call) : await runTool(byName.get(call.name), call, ctx, plan, opts.approve, decided, signal, inbox);
@@ -150,26 +150,34 @@ async function needsApproval(tool: Tool, call: ToolUseBlock, ctx: ToolContext): 
   return tool.kind === "destructive" || !!(await tool.needsApproval?.(call.input, ctx));
 }
 
+// The user's answer, and which file it was about (see Tool.snapshot).
+type Decision = { ok: boolean; file?: string | null };
+
 const request = (c: ToolUseBlock): ApprovalRequest => ({ id: c.id, name: c.name, input: c.input });
 
-// One question for everything in this turn that needs approval. Returns call id -> answer.
+// One question for everything in this turn that needs approval. Returns call id -> decision.
 async function askForAll(
   calls: ToolUseBlock[],
   byName: Map<string, Tool>,
   ctx: ToolContext,
   plan: boolean,
   approve: Approver | undefined,
-): Promise<Map<string, boolean>> {
+): Promise<Map<string, Decision>> {
   const asking: ToolUseBlock[] = [];
+  const files: (string | null | undefined)[] = [];
   for (const call of calls) {
     const tool = byName.get(call.name);
     if (!tool || (plan && tool.kind !== "read")) continue;
     // A failing check isn't approval: runTool repeats it and reports the error.
-    if (await needsApproval(tool, call, ctx).catch(() => false)) asking.push(call);
+    try {
+      if (!(await needsApproval(tool, call, ctx))) continue;
+      files.push(await tool.snapshot?.(call.input, ctx));
+      asking.push(call);
+    } catch {}
   }
   if (asking.length === 0) return new Map();
   const answers = (await approve?.(asking.map(request))) ?? [];
-  return new Map(asking.map((c, i) => [c.id, answers[i] === true]));
+  return new Map(asking.map((c, i) => [c.id, { ok: answers[i] === true, file: files[i] }]));
 }
 
 const failure = (call: ToolUseBlock, code: string, message: string, hint?: string): ToolResultBlock => ({
@@ -188,7 +196,7 @@ async function runTool(
   ctx: ToolContext,
   plan: boolean,
   approve: Approver | undefined,
-  decided: Map<string, boolean>,
+  decided: Map<string, Decision>,
   signal: AbortSignal | undefined,
   inbox: string[],
 ): Promise<ToolResultBlock> {
@@ -202,14 +210,17 @@ async function runTool(
   if (inbox.length && tool.kind !== "read") return held();
   try {
     // Checked again here: an earlier call in this turn may have created the file this one overwrites.
-    let ok = decided.get(call.id);
-    if (ok === undefined && (await needsApproval(tool, call, ctx))) ok = (await approve?.([request(call)]))?.[0] === true;
+    let decision = decided.get(call.id);
+    if (!decision && (await needsApproval(tool, call, ctx))) {
+      const file = await tool.snapshot?.(call.input, ctx);
+      decision = { ok: (await approve?.([request(call)]))?.[0] === true, file };
+    }
     // The user may have typed instead of answering the question above.
     if (inbox.length && tool.kind !== "read") return held();
-    if (ok === false) {
+    if (decision?.ok === false) {
       return fail("DENIED", `The user did not approve ${call.name}`, "Do not retry the same call. Continue without it or ask the user.");
     }
-    return { type: "tool_result", tool_use_id: call.id, content: await tool.run(call.input, ctx) };
+    return { type: "tool_result", tool_use_id: call.id, content: await tool.run(call.input, ctx, decision?.file) };
   } catch (e) {
     if (e instanceof ToolError) return fail(e.code, e.message, e.hint);
     return fail("TOOL_FAILED", e instanceof Error ? e.message : String(e));

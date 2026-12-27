@@ -18,12 +18,23 @@ async function call<T>(cmd: string, input: any): Promise<T> {
 
 const tool = (kind: ToolKind, spec: ToolSpec): Tool => ({ kind, spec, run: (input) => call<string>(spec.name, input) });
 
+const fileId = (input: any) => call<string | null>("file_id", { path: input.path });
+
+// For tools that destroy a file: Rust refuses if the file there isn't the approved one.
+// `approved` comes after the model's input, so the model can't set it.
+const guarded = (kind: ToolKind, spec: ToolSpec): Tool => ({
+  kind,
+  spec,
+  snapshot: fileId,
+  run: (input, _ctx, approved = null) => call<string>(spec.name, { ...input, approved }),
+});
+
 export const tools: Tool[] = [
   tool("read", fsSpecs.list_dir),
   tool("read", fsSpecs.read_file),
-  { ...tool("write", fsSpecs.write_file), needsApproval: (input) => call<boolean>("file_exists", { path: input.path }) },
+  { ...guarded("write", fsSpecs.write_file), needsApproval: async (input) => (await fileId(input)) !== null },
   tool("write", fsSpecs.move_file),
-  tool("destructive", fsSpecs.delete_file),
+  guarded("destructive", fsSpecs.delete_file),
 ];
 
 const model: ModelClient = {

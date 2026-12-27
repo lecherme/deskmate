@@ -86,7 +86,8 @@ fn read_file(shared: State<Shared>, path: String, offset: Option<usize>) -> Tool
 }
 
 #[tauri::command(async)]
-fn write_file(shared: State<Shared>, log: State<ChangeLog>, path: String, content: String) -> ToolResult {
+fn write_file(shared: State<Shared>, log: State<ChangeLog>, path: String, content: String, approved: Option<String>) -> ToolResult {
+    fs_tools::check_approved(&shared.get(), &path, approved.as_deref())?;
     log.add(fs_tools::write_file(&shared.get(), &log.backups, &path, &content)?);
     Ok(format!("Wrote {} chars to {path}", content.chars().count()))
 }
@@ -106,14 +107,15 @@ fn undo_changes(shared: State<Shared>, log: State<ChangeLog>, count: usize) -> V
 }
 
 #[tauri::command(async)]
-fn delete_file(shared: State<Shared>, log: State<ChangeLog>, path: String) -> ToolResult {
+fn delete_file(shared: State<Shared>, log: State<ChangeLog>, path: String, approved: Option<String>) -> ToolResult {
+    fs_tools::check_approved(&shared.get(), &path, approved.as_deref())?;
     log.add(fs_tools::delete_file(&shared.get(), &log.backups, &path)?);
     Ok(format!("Moved {path} to the Trash"))
 }
 
 #[tauri::command(async)]
-fn file_exists(shared: State<Shared>, path: String) -> Result<bool, ToolError> {
-    fs_tools::exists(&shared.get(), &path)
+fn file_id(shared: State<Shared>, path: String) -> Result<Option<String>, ToolError> {
+    fs_tools::file_id(&shared.get(), &path)
 }
 
 #[derive(Serialize)]
@@ -303,7 +305,7 @@ fn main() {
         .manage(Cancel(tokio::sync::Notify::new()))
         .manage(ApiKey(Mutex::new(initial_key())))
         .invoke_handler(tauri::generate_handler![
-            list_dir, read_file, write_file, move_file, undo_changes, delete_file, file_exists,
+            list_dir, read_file, write_file, move_file, undo_changes, delete_file, file_id,
             list_folders, add_folder, set_folder_writable, remove_folder,
             list_chats, read_chat, append_chat, delete_chat, has_key, set_key, complete, cancel_request
         ])

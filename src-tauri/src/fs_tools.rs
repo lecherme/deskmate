@@ -40,8 +40,38 @@ pub fn present(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok()
 }
 
-pub fn exists(access: &Access, path: &str) -> Result<bool, ToolError> {
-    Ok(present(&access.resolve(path, Need::Read)?))
+// Tells one file from another, and from an edited version of itself; None if nothing is there.
+// Renaming keeps the id. It uses metadata only, so it is instant even for huge files.
+pub fn file_id(access: &Access, path: &str) -> Result<Option<String>, ToolError> {
+    let file = access.resolve(path, Need::Read)?;
+    let Ok(link) = fs::symlink_metadata(&file) else { return Ok(None) };
+    // For a link both count: deleting removes the link, writing replaces the file it leads to.
+    Ok(Some(format!("{} {}", stamp(&link)?, stamp(&fs::metadata(&file)?)?)))
+}
+
+fn stamp(meta: &fs::Metadata) -> std::io::Result<String> {
+    #[cfg(unix)]
+    let number = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    // Windows: no stable way to get a file number, so the creation time stands in.
+    #[cfg(not(unix))]
+    let number = meta.created()?;
+    Ok(format!("{number:?} {} {:?}", meta.len(), meta.modified()?))
+}
+
+// The user approved destroying one particular file. If another one is there now, or one appeared
+// where there was none (`approved` is None), refuse. Nothing there means nothing to lose.
+pub fn check_approved(access: &Access, path: &str, approved: Option<&str>) -> Result<(), ToolError> {
+    match file_id(access, path)? {
+        Some(now) if Some(now.as_str()) != approved => Err(err(
+            "CHANGED",
+            format!("The file at {path} is not the one the user was asked about, or it was edited since; nothing was done"),
+            "Look at the folder again. If this step still makes sense, call the tool again and the user will be asked about the current file.",
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub fn list_dir(access: &Access, path: &str) -> ToolResult {
@@ -342,8 +372,34 @@ mod tests {
         let e = read_file(&f.a, "report.docx", None).unwrap_err();
         assert_eq!(e.code, "UNSUPPORTED_TYPE");
         assert!(e.message.contains("a PDF document"));
-        assert!(exists(&f.a, "a.txt").unwrap());
-        assert!(!exists(&f.a, "new.txt").unwrap());
+    }
+
+    #[test]
+    fn approval_covers_one_file_not_its_name() {
+        let f = Fixture::new("approved");
+        let id = |p: &str| file_id(&f.a, p).unwrap();
+        let check = |p: &str, approved: &Option<String>| code(check_approved(&f.a, p, approved.as_deref()));
+        fs::write(f.ws.join("thesis.txt"), "T").unwrap();
+        let old = id("a.txt");
+        assert_eq!(check("a.txt", &old), "ok");
+        assert_eq!(check("a.txt", &None), "CHANGED");
+
+        // Same name, other file. Same size too, so only the file number or time can tell.
+        move_file(&f.a, "a.txt", "keep.txt").unwrap();
+        assert_eq!(check("a.txt", &old), "ok"); // nothing there to lose
+        move_file(&f.a, "thesis.txt", "a.txt").unwrap();
+        assert_eq!(check("a.txt", &old), "CHANGED");
+        assert_eq!(id("keep.txt"), old);
+
+        // Edited while the question was open.
+        let before = id("a.txt");
+        fs::write(f.ws.join("a.txt"), "T, longer").unwrap();
+        assert_eq!(check("a.txt", &before), "CHANGED");
+
+        // A file that appeared after the check that found none.
+        assert_eq!(id("new.txt"), None);
+        fs::write(f.ws.join("new.txt"), "mine").unwrap();
+        assert_eq!(check("new.txt", &None), "CHANGED");
     }
 
     #[test]
