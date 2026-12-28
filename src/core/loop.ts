@@ -201,7 +201,8 @@ async function runTool(
   inbox: string[],
 ): Promise<ToolResultBlock> {
   const fail = (code: string, message: string, hint?: string) => failure(call, code, message, hint);
-  if (signal?.aborted) return fail("STOPPED", `The user stopped the run before ${call.name} started; nothing was done`);
+  const stopped = () => fail("STOPPED", `The user stopped the run before ${call.name} started; nothing was done`);
+  if (signal?.aborted) return stopped();
   if (!tool) return fail("UNKNOWN_TOOL", `No tool named ${call.name}`, "Use one of the listed tools.");
   if (plan && tool.kind !== "read") {
     return fail("PLAN_MODE", `${call.name} changes files and is not allowed in Plan mode`, "Describe this step in your plan instead.");
@@ -215,7 +216,8 @@ async function runTool(
       const file = await tool.snapshot?.(call.input, ctx);
       decision = { ok: (await approve?.([request(call)]))?.[0] === true, file };
     }
-    // The user may have typed instead of answering the question above.
+    // The user may have pressed stop during the checks above, or typed instead of answering.
+    if (signal?.aborted) return stopped();
     if (inbox.length && tool.kind !== "read") return held();
     if (decision?.ok === false) {
       return fail("DENIED", `The user did not approve ${call.name}`, "Do not retry the same call. Continue without it or ask the user.");

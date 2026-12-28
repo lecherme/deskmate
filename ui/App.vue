@@ -154,7 +154,8 @@ function newChat(folder = folders.value[0]) {
 async function openChat(chat: ChatInfo) {
   if (busy.value || chat.id === chatId.value) return;
   const records = await readChat(chat.id).catch((e) => void add({ kind: "notice", text: `打不开这个对话：${e}` }));
-  if (!records) return;
+  // The user may have sent a message while it was loading: stay in the chat that is working.
+  if (!records || busy.value) return;
   newChat(chat.meta.folder as Folder);
   chatId.value = chat.id;
   promptFolders = knownFolders = chat.meta.folders ?? folders.value;
@@ -187,8 +188,8 @@ async function removeChat(chat: ChatInfo) {
 }
 
 function approve(calls: ApprovalRequest[]): Promise<boolean[]> {
-  // The user just said something: the loop holds these steps back, so there is nothing to ask.
-  if (inbox.value.length) return Promise.resolve(calls.map(() => false));
+  // The user just said something or pressed stop: the loop holds these steps back, so there is nothing to ask.
+  if (inbox.value.length || stopping.value) return Promise.resolve(calls.map(() => false));
   asks.value = calls.map(toAsk);
   scrollDown();
   return new Promise((resolve) => {
@@ -231,6 +232,7 @@ async function startPlan() {
 
 async function run(task: string, mode: Mode, note = "") {
   busy.value = true;
+  stopper = new AbortController(); // before the first await, so the stop button works from the start
   planReady.value = false;
   if (!chatId.value) {
     chatId.value = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -245,7 +247,6 @@ async function run(task: string, mode: Mode, note = "") {
     text = foldersNote(folders.value) + text;
     await save({ type: "folders", folders: folders.value });
   }
-  stopper = new AbortController();
   let changed = 0;
   const taskId = await invoke<number>("begin_task", { chat: chatId.value });
   const r = await runTask({

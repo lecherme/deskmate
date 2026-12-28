@@ -323,6 +323,31 @@ describe("stopping", () => {
     await access(path.join(workspace, "notes.txt"));
   });
 
+  it.each(["needsApproval", "snapshot", "approve"])("doesn't run a tool when the user stops during %s", async (at) => {
+    const stop = new AbortController();
+    let ran = false;
+    let checks = 0;
+    const tool: Tool = {
+      kind: "write", spec: { name: "w", description: "", input_schema: { type: "object" } },
+      // Needs approval only the second time, so the question comes right before running it.
+      needsApproval: async () => {
+        if (++checks < 2) return false;
+        if (at === "needsApproval") stop.abort();
+        return at !== "needsApproval";
+      },
+      snapshot: async () => (at === "snapshot" && stop.abort(), "id"),
+      run: async () => ((ran = true), "ran"),
+    };
+    const r = await runAgent({
+      model: scripted([call("a", "w", {})]).model, tools: [tool], system: "s", task: "x", ctx: { workspace: "" }, signal: stop.signal,
+      approve: async (cs) => (at === "approve" && stop.abort(), cs.map(() => true)),
+    });
+
+    expect(ran).toBe(false);
+    expect(r.status).toBe("stopped");
+    expect(JSON.parse((r.messages.at(-1)!.content as any[])[0].content).error.code).toBe("STOPPED");
+  });
+
   it("reports a cancelled model request as stopped, not as an error", async () => {
     const workspace = await ws();
     const stop = new AbortController();
