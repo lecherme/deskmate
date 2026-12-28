@@ -10,6 +10,7 @@ import { hasPastedKey, hideKeys, isKeyTalk } from "./key-talk.js";
 import { deleteChat, listChats, readChat, saveRecord, type ChatInfo, type ChatRecord } from "./chats.js";
 import Markdown from "./Markdown.vue";
 import Sidebar from "./Sidebar.vue";
+import { explain, type Offer, type Undone } from "./undo-talk.js";
 import { short, show, type Entry, type State, type Undo } from "./transcript.js";
 
 type Ask = { id: string; verb: string; file: string; what: string; content?: string; checked: boolean };
@@ -75,8 +76,9 @@ const chosen = computed(() => {
   return [...counts].map(([verb, n]) => `${verb} ${n} 个`).join("、");
 });
 
-// Changes are undone newest first, so only the latest batch offers the button.
-const undoable = computed(() => entries.value.filter((e): e is Undo => e.kind === "undo" && !e.done).at(-1));
+// Changes are undone newest first, so only the latest batch offers the button. What an undo
+// could not restore can always be tried again.
+const undoable = computed(() => entries.value.filter((e): e is Undo => e.kind === "undo" && !e.done && !e.retry).at(-1));
 
 // While the card is open it already lists these steps.
 const shown = computed(() => entries.value.filter((e) => !(e.kind === "step" && asks.value.some((a) => a.id === e.id))));
@@ -104,7 +106,12 @@ async function scrollDown() {
 
 async function undo(entry: Undo) {
   entry.done = true;
-  const { restored, failed, unsure } = await invoke<{ restored: number; failed: string[]; unsure: string[] }>("undo_task", { task: entry.task });
+  const undone = await invoke<Undone>("undo_task", { task: entry.task }).catch(async (e) => {
+    entry.done = false;
+    await add({ kind: "notice", text: `撤销没有完成，可以再试一次：${e}` });
+  });
+  if (!undone) return;
+  const { restored, failed, unsure } = undone;
   const text = restored ? `已撤销 ${restored} 处改动。` : "没能还原。";
   if (entry.count) {
     await add({ kind: "assistant", text });
@@ -117,18 +124,29 @@ async function undo(entry: Undo) {
     }
     if (unsure.length) await add({ kind: "notice", text: `这些说不准有没有做完，我没有动，请你看一下：\n${unsure.join("\n")}` });
   }
-  if (failed.length) await add({ kind: "notice", text: `这些没能还原，可能你后来改过，或原来的位置有了同名文件。删除和替换前的文件还在废纸篓里：\n${failed.join("\n")}` });
+  if (failed.length) {
+    await add({ kind: "notice", text: explain(failed, (path) => short(path, folders.value)) });
+    await add({ kind: "undo", task: entry.task, chat: entry.chat, count: failed.length, done: false, retry: true });
+  }
   await refreshFiles();
 }
 
-// After a restart, or when its chat is opened again, the last task can still be undone.
+async function giveUp(entry: Undo) {
+  entry.done = true;
+  await invoke("give_up_undo", { task: entry.task });
+}
+
+// After a restart, or when its chat is opened again, the last task can still be undone, and so
+// can whatever an earlier undo could not restore.
 async function offerUndo(chat?: string) {
-  const last = await invoke<{ task: number; chat: string; count: number; unsure: string[] } | null>("last_task");
-  if (!last || (chat && last.chat !== chat)) return;
-  if (last.unsure.length) {
-    await add({ kind: "notice", text: `上次没做完就停了。这些文件说不准有没有改好，我没有动，请你看一下：\n${last.unsure.join("\n")}` });
+  for (const o of await invoke<Offer[]>("undo_offers")) {
+    if (chat && o.chat !== chat) continue;
+    if (o.unsure.length) {
+      await add({ kind: "notice", text: `上次没做完就停了。这些文件说不准有没有改好，我没有动，请你看一下：\n${o.unsure.join("\n")}` });
+    }
+    if (o.failed.length) await add({ kind: "notice", text: `之前撤销时，这些还没能还原：\n${o.failed.join("\n")}` });
+    await add({ kind: "undo", task: o.task, chat: o.chat, count: o.count, done: false, earlier: true, retry: o.failed.length > 0 });
   }
-  await add({ kind: "undo", task: last.task, chat: last.chat, count: last.count, done: false, earlier: true });
 }
 
 let saveFailed = false;
@@ -348,6 +366,10 @@ onMounted(async () => {
           </component>
           <pre v-if="e.detail">{{ e.detail }}</pre>
         </component>
+        <div v-else-if="e.kind === 'undo' && e.retry" v-show="!e.done" class="actions">
+          <button type="button" class="undo" :disabled="busy" @click="undo(e)">再试一次，还原这 {{ e.count }} 处</button>
+          <button type="button" class="quiet" :disabled="busy" @click="giveUp(e)">不用还原了</button>
+        </div>
         <button v-else-if="e.kind === 'undo'" v-show="e === undoable" type="button" class="undo" :disabled="busy" @click="undo(e)">
           {{ !e.count ? "知道了" : e.earlier ? `撤销上次任务的 ${e.count} 处改动` : `撤销这 ${e.count} 处改动` }}
         </button>

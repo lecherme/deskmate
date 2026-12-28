@@ -65,6 +65,12 @@ impl Fixture {
     }
 }
 
+impl Log {
+    fn last(&self) -> Option<Last> {
+        self.offers().pop()
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.base);
@@ -148,7 +154,7 @@ fn killed_during_a_change() {
             let before = f.tree();
             f.crash(job, point);
             let r = f.undo_last();
-            assert_eq!((r.failed, r.unsure), (vec![], vec![]), "{job} at {point}");
+            assert_eq!((failed(&r), r.unsure.len()), (vec![], 0), "{job} at {point}");
             assert_eq!(f.tree(), before, "{job} at {point}");
         }
     }
@@ -167,7 +173,7 @@ fn killed_during_an_undo() {
             let before = f.files();
             f.crash(job, point);
             let r = f.undo_last();
-            assert_eq!((r.failed, r.unsure), (vec![], vec![]), "{job} at {point}");
+            assert_eq!((failed(&r), r.unsure.len()), (vec![], 0), "{job} at {point}");
             // An empty folder may stay behind.
             assert_eq!(f.files(), before, "{job} at {point}");
         }
@@ -195,7 +201,7 @@ fn killed_at_random_moments() {
         c.kill().unwrap();
         c.wait().unwrap();
         let r = f.undo_last();
-        assert_eq!((r.failed, r.unsure), (vec![], vec![]), "round {round}");
+        assert_eq!((failed(&r), r.unsure.len()), (vec![], 0), "round {round}");
         assert!(r.restored > 3);
         assert_eq!(f.tree(), before, "round {round}");
     }
@@ -211,7 +217,7 @@ fn says_so_when_it_cannot_tell_and_leaves_the_file_alone() {
         let last = f.open().last().unwrap();
         assert_eq!((last.count, last.unsure), (1, vec![path.to_string()]), "{job} at {point}");
         let r = f.undo_last();
-        assert_eq!((r.restored, r.unsure, r.failed), (1, vec![path.to_string()], vec![]), "{job} at {point}");
+        assert_eq!((r.restored, failed(&r), r.unsure.clone()), (1, vec![], vec![path.to_string()]), "{job} at {point}");
         assert_eq!((f.read(path), f.read("b.txt")), ("mine".into(), "B".into()));
         assert!(f.open().last().is_none());
     }
@@ -234,7 +240,7 @@ fn steps_that_lead_to_an_uncertain_file_are_left_alone_too() {
     fs::write(&file, lines[..lines.len() - 1].join("\n")).unwrap();
     fs::write(f.ws.join("k.txt"), "mine").unwrap();
     let r = f.undo_last();
-    assert_eq!((r.restored, r.failed, r.unsure), (1, vec![], vec!["k.txt".to_string()]));
+    assert_eq!((r.restored, failed(&r), r.unsure.clone()), (1, vec![], vec!["k.txt".to_string()]));
     assert_eq!((f.read("k.txt"), f.read("b.txt")), ("mine".into(), "B".into()));
     assert!(!f.ws.join("a.txt").exists());
 }
@@ -253,7 +259,7 @@ fn never_overwrites_what_the_user_did_after_the_restart() {
     fs::write(f.ws.join("b.txt"), "draft, edited").unwrap();
     let task = log.last().unwrap().task;
     let r = log.undo(&f.a, task);
-    assert_eq!((r.restored, r.failed), (0, vec!["b.txt".to_string(), "a.txt".to_string()]));
+    assert_eq!((r.restored, failed(&r)), (0, vec!["b.txt", "a.txt"]));
     assert_eq!((f.read("a.txt"), f.read("b.txt")), ("mine".into(), "draft, edited".into()));
 }
 
@@ -322,5 +328,206 @@ fn does_nothing_when_the_plan_cannot_be_saved() {
     let _ = fs::remove_file(&file);
     fs::create_dir_all(&file).unwrap(); // can't be opened for writing
     assert_eq!(log.delete(&f.a, "a.txt").unwrap_err().code, "LOG_FAILED");
+    assert_eq!(f.read("a.txt"), "A");
+}
+
+fn failed(r: &Undone) -> Vec<&str> {
+    r.failed.iter().map(|f| f.path.as_str()).collect()
+}
+
+fn read_only(dir: &Path, on: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
+}
+
+#[test]
+fn a_replaced_file_stays_until_the_old_version_is_ready_to_go_back() {
+    let f = Fixture::new("retry-replace");
+    let before = f.tree();
+    let mut log = f.open();
+    let task = log.begin("chat-1");
+    log.write(&f.a, "a.txt", "second").unwrap();
+    // The backup can't be read for now, or not all of it.
+    let backup = f.base.join("data/backups/0");
+    fs::rename(&backup, f.base.join("away")).unwrap();
+    for partial in [false, true] {
+        if partial {
+            fs::write(&backup, "").unwrap();
+        }
+        let r = log.undo(&f.a, task);
+        assert_eq!((r.restored, failed(&r)), (0, vec!["a.txt"]));
+        assert_eq!(f.read("a.txt"), "second");
+        assert_eq!(f.tree().len(), before.len(), "left something behind");
+    }
+    assert_eq!(log.last().unwrap().count, 1);
+    drop(log);
+    fs::rename(f.base.join("away"), &backup).unwrap();
+    assert_eq!(f.undo_last().restored, 1);
+    assert_eq!(f.tree(), before);
+    assert!(f.open().last().is_none());
+}
+
+#[test]
+fn a_failed_undo_can_be_tried_again() {
+    for restart in [false, true] {
+        let f = Fixture::new(&format!("retry-{restart}"));
+        fs::write(f.ws.join("docs/d.txt"), "D").unwrap();
+        fs::write(f.ws.join("docs/r.txt"), "R").unwrap();
+        let before = f.tree();
+        let mut log = f.open();
+        let task = log.begin("chat-1");
+        log.delete(&f.a, "docs/d.txt").unwrap();
+        log.write(&f.a, "docs/r.txt", "second").unwrap();
+        log.delete(&f.a, "a.txt").unwrap();
+        read_only(&f.ws.join("docs"), true);
+        let r = log.undo(&f.a, task);
+        read_only(&f.ws.join("docs"), false);
+        assert_eq!((r.restored, failed(&r)), (1, vec!["docs/r.txt", "docs/d.txt"]));
+        assert_eq!((f.read("a.txt"), f.read("docs/r.txt")), ("A".into(), "second".into()));
+        if restart {
+            drop(log);
+            log = f.open();
+        }
+        assert_eq!(log.last().unwrap().count, 2);
+        let r = log.undo(&f.a, task);
+        assert_eq!((r.restored, failed(&r)), (2, vec![]));
+        assert_eq!(f.tree(), before);
+        assert!(log.last().is_none());
+    }
+}
+
+#[test]
+fn steps_before_a_failed_one_wait_for_it() {
+    let f = Fixture::new("retry-chain");
+    let before = f.tree();
+    let mut log = f.open();
+    let task = log.begin("chat-1");
+    log.write(&f.a, "a.txt", "second").unwrap();
+    log.write(&f.a, "a.txt", "third").unwrap();
+    log.move_file(&f.a, "a.txt", "c.txt").unwrap();
+    log.move_file(&f.a, "b.txt", "a.txt").unwrap();
+    fs::write(f.ws.join("b.txt"), "mine").unwrap(); // in the way of the last step's undo
+    let r = log.undo(&f.a, task);
+    assert_eq!((r.restored, failed(&r).len()), (0, 4));
+    assert_eq!((f.read("a.txt"), f.read("b.txt"), f.read("c.txt")), ("B".into(), "mine".into(), "third".into()));
+    fs::remove_file(f.ws.join("b.txt")).unwrap();
+    assert_eq!(log.undo(&f.a, task).restored, 4);
+    assert_eq!(f.tree(), before);
+}
+
+#[test]
+fn undoing_a_move_leaves_another_file_alone() {
+    let f = Fixture::new("moved-other");
+    let before = f.files();
+    let mut log = f.open();
+    let task = log.begin("chat-1");
+    log.move_file(&f.a, "a.txt", "m/a.txt").unwrap();
+    fs::rename(f.ws.join("m/a.txt"), f.ws.join("kept.txt")).unwrap();
+    fs::write(f.ws.join("m/a.txt"), "mine").unwrap();
+    let r = log.undo(&f.a, task);
+    assert_eq!((r.restored, failed(&r)), (0, vec!["m/a.txt"]));
+    assert_eq!(f.read("m/a.txt"), "mine");
+    assert!(!f.ws.join("a.txt").exists());
+    // With the right file back in its place, it works.
+    fs::remove_file(f.ws.join("m/a.txt")).unwrap();
+    fs::rename(f.ws.join("kept.txt"), f.ws.join("m/a.txt")).unwrap();
+    assert_eq!(log.undo(&f.a, task).restored, 1);
+    assert_eq!(f.files(), before);
+}
+
+#[test]
+fn undoing_a_move_still_works_after_an_edit() {
+    let f = Fixture::new("moved-edited");
+    let mut log = f.open();
+    let task = log.begin("chat-1");
+    log.move_file(&f.a, "a.txt", "m/a.txt").unwrap();
+    log.move_file(&f.a, "docs", "m/docs").unwrap();
+    fs::write(f.ws.join("m/a.txt"), "A, edited in place").unwrap();
+    fs::write(f.ws.join("m/docs/new.txt"), "mine").unwrap();
+    assert_eq!(log.undo(&f.a, task).restored, 2);
+    assert_eq!((f.read("a.txt"), f.read("docs/new.txt")), ("A, edited in place".into(), "mine".into()));
+}
+
+// Backups are then copies, so what comes back is a new file with the old contents.
+#[cfg(target_os = "linux")]
+#[test]
+fn moves_can_be_undone_when_the_backups_are_on_another_disk() {
+    let f = Fixture::new("two-disks");
+    let data = PathBuf::from(format!("/dev/shm/deskmate-log-{}", std::process::id()));
+    let before = f.tree();
+    let mut log = Log::open(&data);
+    let task = log.begin("chat-1");
+    log.move_file(&f.a, "a.txt", "m/a.txt").unwrap();
+    log.move_file(&f.a, "m/a.txt", "c.txt").unwrap();
+    log.write(&f.a, "c.txt", "second").unwrap();
+    log.delete(&f.a, "c.txt").unwrap();
+    let r = log.undo(&f.a, task);
+    let _ = fs::remove_dir_all(&data);
+    assert_eq!((r.restored, failed(&r)), (4, vec![]));
+    assert_eq!(f.tree(), before);
+}
+
+#[test]
+fn what_could_not_be_undone_outlives_newer_tasks_until_the_user_gives_up() {
+    let f = Fixture::new("give-up");
+    let mut log = f.open();
+    let first = log.begin("chat-1");
+    log.delete(&f.a, "a.txt").unwrap();
+    fs::write(f.ws.join("a.txt"), "mine").unwrap();
+    let r = log.undo(&f.a, first);
+    assert_eq!((r.failed[0].code, r.failed[0].origin.as_path()), ("ALREADY_EXISTS", f.ws.join("a.txt").as_path()));
+    log.begin("chat-2");
+    log.delete(&f.a, "b.txt").unwrap();
+    drop(log);
+    let mut log = f.open();
+    let offers = log.offers();
+    assert_eq!(offers.iter().map(|o| (o.chat.as_str(), o.count, o.failed.len())).collect::<Vec<_>>(), [("chat-1", 1, 1), ("chat-2", 1, 0)]);
+    log.give_up(first);
+    drop(log);
+    let log = f.open();
+    assert_eq!(log.offers().len(), 1);
+    assert_eq!(fs::read_dir(f.base.join("data/backups")).unwrap().count(), 1);
+    assert_eq!(f.read("a.txt"), "mine");
+}
+
+// Logs written before marks had the birth time.
+#[test]
+fn a_move_in_an_older_log_can_still_be_undone() {
+    let f = Fixture::new("old-log");
+    let before = f.tree();
+    {
+        let mut log = f.open();
+        log.begin("chat-1");
+        log.move_file(&f.a, "a.txt", "m/a.txt").unwrap();
+    }
+    let file = f.base.join("data/undo.jsonl");
+    let text = fs::read_to_string(&file).unwrap();
+    let start = text.find("\"mark\":\"").unwrap() + 8;
+    let end = start + text[start..].find('"').unwrap();
+    let short = text[start..end].rsplit_once(' ').unwrap().0;
+    fs::write(&file, format!("{}{short}{}", &text[..start], &text[end..])).unwrap();
+    assert_eq!(f.undo_last().restored, 1);
+    assert_eq!(f.tree(), before);
+}
+
+#[test]
+fn killed_while_trying_again_after_newer_tasks() {
+    let f = Fixture::new("kill-retry");
+    {
+        let mut log = f.open();
+        let first = log.begin("chat-1");
+        log.delete(&f.a, "a.txt").unwrap();
+        fs::write(f.ws.join("a.txt"), "mine").unwrap();
+        log.undo(&f.a, first);
+        log.begin("chat-2");
+        log.delete(&f.a, "b.txt").unwrap();
+        fs::remove_file(f.ws.join("a.txt")).unwrap();
+        // As if killed right after starting on it again.
+        log.note(0, State::Undoing);
+    }
+    let mut log = f.open();
+    let offers = log.offers();
+    assert_eq!(offers.iter().map(|o| o.chat.as_str()).collect::<Vec<_>>(), ["chat-1", "chat-2"]);
+    assert_eq!(log.undo(&f.a, offers[0].task).restored, 1);
     assert_eq!(f.read("a.txt"), "A");
 }

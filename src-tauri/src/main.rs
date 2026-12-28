@@ -96,10 +96,15 @@ fn begin_task(log: State<Changes>, chat: String) -> u64 {
     log.0.lock().unwrap().begin(&chat)
 }
 
-// The newest task that can be undone, if any. For the undo button after a restart.
+// For the undo buttons after a restart: the newest task that can be undone, after older ones whose undo failed.
 #[tauri::command(async)]
-fn last_task(log: State<Changes>) -> Option<Last> {
-    log.0.lock().unwrap().last()
+fn undo_offers(log: State<Changes>) -> Vec<Last> {
+    log.0.lock().unwrap().offers()
+}
+
+#[tauri::command(async)]
+fn give_up_undo(log: State<Changes>, task: u64) {
+    log.0.lock().unwrap().give_up(task)
 }
 
 // For the user's undo button; the model has no tool for it.
@@ -305,7 +310,7 @@ fn main() {
         .manage(Cancel(tokio::sync::Notify::new()))
         .manage(ApiKey(Mutex::new(initial_key())))
         .invoke_handler(tauri::generate_handler![
-            list_dir, read_file, write_file, move_file, begin_task, last_task, undo_task, delete_file, file_id,
+            list_dir, read_file, write_file, move_file, begin_task, undo_offers, give_up_undo, undo_task, delete_file, file_id,
             list_folders, add_folder, set_folder_writable, remove_folder,
             list_chats, read_chat, append_chat, delete_chat, has_key, set_key, complete, cancel_request
         ])

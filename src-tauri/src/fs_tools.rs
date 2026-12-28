@@ -184,8 +184,68 @@ fn mark(p: &Path) -> Option<String> {
     let number = std::os::unix::fs::MetadataExt::ino(&meta);
     #[cfg(not(unix))]
     let number = meta.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    Some(format!("{number} {} {modified}", meta.len()))
+    let nanos = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let modified = nanos(meta.modified().ok()?);
+    let born = meta.created().map_or(0, nanos);
+    Some(format!("{number} {} {modified} {born}", meta.len()))
+}
+
+// Do two marks belong to the same file or folder, whether or not it was edited in between?
+// Some disks give a deleted file's number to the next new one, so its birth time counts too.
+// Marks from before it was recorded don't have it.
+fn same_file(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.split(' ').collect(), b.split(' ').collect());
+    a[0] == b[0] && (a.len() < 4 || b.len() < 4 || a[3] == b[3])
+}
+
+// Renames only if nothing is at `to`. The system checks and renames in one go, so a file that
+// another program puts there at the last moment is safe. A disk that can't do this gives an
+// error; never fall back to a plain rename, which would overwrite.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let (from, to) = (CString::new(from.as_os_str().as_bytes())?, CString::new(to.as_os_str().as_bytes())?);
+    #[cfg(target_os = "macos")]
+    let result = {
+        extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        const RENAME_EXCL: c_uint = 4;
+        // SAFETY: both are valid C strings that outlive the call.
+        unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) }
+    };
+    #[cfg(target_os = "linux")]
+    let result = {
+        extern "C" {
+            fn renameat2(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        const AT_FDCWD: c_int = -100;
+        const RENAME_NOREPLACE: c_uint = 1;
+        // SAFETY: both are valid C strings that outlive the call.
+        unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) }
+    };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn rename_new(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn move_error(e: std::io::Error, src: &Path, dst: &Path) -> ToolError {
+    // How the system says the disk can't do it: ENOTSUP on macOS, EINVAL on Linux.
+    #[cfg(target_os = "macos")]
+    let unsupported = e.raw_os_error() == Some(45);
+    #[cfg(not(target_os = "macos"))]
+    let unsupported = e.raw_os_error() == Some(22) && !dst.starts_with(src);
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        return err("ALREADY_EXISTS", format!("{} already exists", dst.display()), "Pick another name, or include the file name if 'to' is a folder.");
+    }
+    if unsupported || e.kind() == std::io::ErrorKind::Unsupported {
+        let message = format!("The disk with {} can't move files without the risk of overwriting one, so nothing was moved", src.display());
+        return err("MOVE_UNSUPPORTED", message, "Don't retry or work around it. Tell the user to move it by hand.");
+    }
+    e.into()
 }
 
 // Lets tests kill the process at a chosen step.
@@ -255,19 +315,36 @@ fn restore_temp(backup: &Path, to: &Path) -> PathBuf {
     to.with_file_name(format!(".deskmate-restore-{}.tmp", backup.file_name().unwrap().to_string_lossy()))
 }
 
-fn restore(backup: &Path, to: &Path) -> std::io::Result<()> {
-    if place(backup, to).is_ok() {
-        return Ok(());
+// Restoring takes two steps, so that everything that can go wrong with the old version does so
+// before the current one is touched. First puts it, complete, next to where it belongs.
+fn prepare(old: &Old, to: &Path) -> Result<PathBuf, ToolError> {
+    if !old.saved() {
+        return Err(ToolError { code: "NO_BACKUP", message: format!("The backup for {} can't be read", to.display()), hint: None });
     }
-    if present(to) {
-        return Err(std::io::ErrorKind::AlreadyExists.into());
-    }
-    // The backup is on another disk.
-    let temp = restore_temp(backup, to);
-    copy_safely(backup, &temp).and_then(|_| place(&temp, to)).inspect_err(|_| {
+    let temp = restore_temp(&old.backup, to);
+    let _ = fs::remove_file(&temp);
+    // Linking doesn't work if the backup is on another disk.
+    fs::hard_link(&old.backup, &temp).or_else(|_| copy_safely(&old.backup, &temp)).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })?;
-    fs::remove_file(backup)
+    Ok(temp)
+}
+
+// Then moves it into place. The backup goes only after that worked.
+fn put_back(temp: &Path, old: &Old, to: &Path) -> Result<(), ToolError> {
+    place(temp, to).map_err(|e| {
+        let _ = fs::remove_file(temp);
+        match e.kind() {
+            std::io::ErrorKind::AlreadyExists => ToolError { code: "ALREADY_EXISTS", message: format!("{} already exists", to.display()), hint: None },
+            _ => e.into(),
+        }
+    })?;
+    let _ = fs::remove_file(&old.backup);
+    Ok(())
+}
+
+fn restore(old: &Old, to: &Path) -> Result<(), ToolError> {
+    put_back(&prepare(old, to)?, old, to)
 }
 
 fn missing_parents(file: &Path) -> Vec<PathBuf> {
@@ -330,7 +407,7 @@ fn write(file: &Path, content: &str, temp: &Path, old: Option<&Old>) -> Result<(
     }
     if let Err(e) = place(temp, file) {
         if let Some(old) = old {
-            restore(&old.backup, file)?;
+            restore(old, file)?;
         }
         return Err(e.into());
     }
@@ -343,7 +420,10 @@ impl Change {
             Change::Moved { src, dst, .. } => {
                 fs::create_dir_all(dst.parent().unwrap())?;
                 step("folders");
-                Ok(fs::rename(src, dst)?)
+                rename_new(src, dst).map_err(|e| {
+                    self.remove_folders();
+                    move_error(e, src, dst)
+                })
             }
             Change::Written { file, content, temp, old, .. } => {
                 fs::create_dir_all(file.parent().unwrap())?;
@@ -407,7 +487,7 @@ impl Change {
     pub fn look(&self) -> Found {
         match self {
             Change::Moved { src, dst, mark: m, .. } => match (mark(src), mark(dst)) {
-                (Some(s), None) if s == *m => Found::NotDone,
+                (Some(s), _) if s == *m => Found::NotDone,
                 (None, Some(d)) if d == *m => Found::Done,
                 _ => Found::Unsure,
             },
@@ -454,27 +534,63 @@ impl Change {
         }
     }
 
+    // Where the undo puts the file back.
+    pub fn origin(&self) -> &Path {
+        self.places()[0]
+    }
+
+    // A restored file may be a copy with a new mark. If this change moved the file before that,
+    // it takes over the new mark, so that its own undo still knows the file. True if it did.
+    pub fn follow(&mut self, undone: &Change) -> bool {
+        let (Change::Moved { mark: known, .. }, Some(now)) = (&mut *self, mark(undone.origin())) else { return false };
+        let before = match undone {
+            Change::Moved { mark, .. } => mark,
+            Change::Written { old: Some(old), .. } | Change::Deleted { old, .. } => &old.mark,
+            Change::Written { old: None, .. } => return false,
+        };
+        if !same_file(known, before) || same_file(before, &now) {
+            return false;
+        }
+        *known = now;
+        true
+    }
+
+    // For an undo that failed: did it get as far as taking the new version away?
+    pub fn half_undone(&self) -> bool {
+        matches!(self, Change::Written { file, old: Some(old), .. } if !present(file) && old.saved())
+    }
+
     // Undoes it. Never overwrites: a file the user has edited or replaced since then stays as it is.
-    // `half`: see Found::Half.
+    // If it fails, the backup is still there, so it can be tried again. `half`: see Found::Half.
     pub fn undo(&self, access: &Access, half: bool) -> Result<(), ToolError> {
         let allowed = |p: &Path| access.resolve(&p.to_string_lossy(), Need::Write);
         let result = match self {
-            Change::Moved { src, dst, .. } => {
-                plan_move(access, &dst.to_string_lossy(), &src.to_string_lossy()).and_then(|back| back.perform())
-            }
+            Change::Moved { to, src, dst, mark: known, .. } => match mark(dst) {
+                Some(now) if !same_file(&now, known) => {
+                    Err(ToolError { code: "NOT_SAME", message: format!("{to} is not the file that was moved there"), hint: None })
+                }
+                _ => plan_move(access, &dst.to_string_lossy(), &src.to_string_lossy()).and_then(|back| back.perform()),
+            },
             Change::Written { path, file, content, old, .. } => allowed(file).and_then(|file| {
+                let ready = old.as_ref().map(|old| prepare(old, &file).map(|temp| (temp, old))).transpose()?;
                 if !half {
-                    if !holds(&file, content.as_bytes()) {
-                        return Err(ToolError { code: "CHANGED", message: format!("{path} was changed since"), hint: None });
-                    }
-                    to_trash(&file).map_err(|message| ToolError { code: "TRASH_FAILED", message, hint: None })?;
+                    let gone = if holds(&file, content.as_bytes()) {
+                        to_trash(&file).map_err(|message| ToolError { code: "TRASH_FAILED", message, hint: None })
+                    } else {
+                        Err(ToolError { code: "CHANGED", message: format!("{path} was changed since"), hint: None })
+                    };
+                    gone.inspect_err(|_| {
+                        if let Some((temp, _)) = &ready {
+                            let _ = fs::remove_file(temp);
+                        }
+                    })?;
                     step("undo-trashed");
                 }
-                Ok(old.as_ref().map_or(Ok(()), |old| restore(&old.backup, &file))?)
+                ready.map_or(Ok(()), |(temp, old)| put_back(&temp, old, &file))
             }),
             Change::Deleted { file, old, .. } => allowed(file).and_then(|file| {
                 fs::create_dir_all(file.parent().unwrap())?;
-                Ok(restore(&old.backup, &file)?)
+                restore(old, &file)
             }),
         };
         self.remove_folders();
@@ -639,6 +755,24 @@ mod tests {
         assert_eq!(code(delete_file(&f.a, &f.bak(), "../secret.txt")), "NOT_ALLOWED");
         delete_file(&f.a, &f.bak(), "b.txt").unwrap();
         assert_eq!(code(delete_file(&f.a, &f.bak(), "b.txt")), "NOT_FOUND");
+    }
+
+    // Another program puts something at the target after the check, right before the move.
+    #[test]
+    fn moving_never_replaces_what_appears_at_the_last_moment() {
+        let f = Fixture::new("race");
+        let there = plan_move(&f.a, "a.txt", "b.txt").unwrap();
+        fs::write(f.ws.join("b.txt"), "someone else's").unwrap();
+        assert_eq!(code(there.perform()), "ALREADY_EXISTS");
+        assert_eq!(there.look(), Found::NotDone);
+        assert_eq!(fs::read_to_string(f.ws.join("a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(f.ws.join("b.txt")).unwrap(), "someone else's");
+
+        // A plain rename would replace an empty folder too.
+        let folder = plan_move(&f.a, "docs", "new/docs").unwrap();
+        fs::create_dir_all(f.ws.join("new/docs")).unwrap();
+        assert_eq!(code(folder.perform()), "ALREADY_EXISTS");
+        assert!(f.ws.join("docs").exists() && f.ws.join("new/docs").exists());
     }
 
     #[test]

@@ -1,0 +1,21 @@
+// Tells the user which files an undo could not restore, why, and what to do about it.
+export type Failure = { path: string; origin: string; code: string };
+export type Undone = { restored: number; failed: Failure[]; unsure: string[] };
+export type Offer = { task: number; chat: string; count: number; unsure: string[]; failed: string[] };
+
+const REASONS: Record<string, (origin: string) => string> = {
+  CHANGED: () => "你后来改过或移走了它，我没有动。想要原来的版本，可以去废纸篓里找",
+  NOT_SAME: (origin) => `这里现在的文件不是当初移过去的那个（也可能是别的软件重新保存过），我没有动。要还原，请自己把对的那个移回 ${origin}`,
+  NOT_FOUND: (origin) => `它已经不在这里了。找到后可以自己移回 ${origin}`,
+  ALREADY_EXISTS: (origin) => `${origin} 已经有一个同名文件，我没有盖掉它。先把那个改名或移走，再试一次`,
+  TRASH_FAILED: () => "现在的版本没能放进废纸篓，所以先没动。可以再试一次",
+  NO_BACKUP: () => "读不到备份，所以先没动。可以去废纸篓里找原来的版本",
+  MOVE_UNSUPPORTED: (origin) => `这个磁盘不支持安全地移动，请自己移回 ${origin}`,
+  READ_ONLY: () => "这个文件夹现在是只读的。在下面的“能看到”里允许修改，再试一次",
+  NOT_ALLOWED: () => "这个文件夹已经不在共享里了。重新添加并允许修改，再试一次",
+  WAITS: () => "要等同一个文件后面的改动先还原，再试一次就会接着做",
+};
+const OTHER = () => "没能写回去。看看磁盘是不是满了、没连上，或不能修改，再试一次";
+
+export const explain = (failed: Failure[], short: (path: string) => string) =>
+  `有 ${failed.length} 处没能还原：\n${failed.map((f) => `• ${short(f.path)}：${(REASONS[f.code] ?? OTHER)(short(f.origin))}。`).join("\n")}`;

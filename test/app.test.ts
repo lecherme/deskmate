@@ -37,7 +37,7 @@ async function open(): Promise<any> {
   const app = createApp({ ...App, render: none });
   const vm = app.mount({}) as any;
   unmount = () => app.unmount();
-  await vi.waitFor(() => expect(called("last_task")).toHaveLength(1));
+  await vi.waitFor(() => expect(called("undo_offers")).toHaveLength(1));
   return vm.$.setupState;
 }
 
@@ -50,6 +50,7 @@ beforeEach(() => {
     list_folders: () => [work],
     list_dir: () => "(empty)",
     list_chats: () => [chatB],
+    undo_offers: () => [],
     begin_task: () => ++tasks,
     complete: () => reply(say("ok")),
   };
@@ -138,4 +139,48 @@ it("stopping while a file is being checked opens no approval card and changes no
   expect(await card).toBe(false);
   expect(called("delete_file")).toEqual([]);
   expect(ui.entries.at(-1).text).toContain("已停止");
+});
+
+const undos = (ui: any) => ui.entries.filter((e: any) => e.kind === "undo" && !e.done);
+
+it("says what could not be undone, and lets the user try again or give up", async () => {
+  const ui = await open();
+  rust.commands.complete = () => reply(...(called("move_file").length ? [say("done")] : [use("move_file", { from: "a.txt", to: "m/a.txt" })]));
+  await send(ui, "move it");
+  const failure = { path: "m/a.txt", origin: "/w/a.txt", code: "NOT_SAME" };
+  rust.commands.undo_task = () => ({ restored: 0, failed: [failure], unsure: [] });
+  await ui.undo(undos(ui)[0]);
+  const notice = ui.entries.findLast((e: any) => e.kind === "notice").text;
+  expect(notice).toContain("m/a.txt");
+  expect(notice).toContain("不是当初移过去的那个");
+  expect(undos(ui)).toMatchObject([{ task: 1, count: 1, retry: true }]);
+
+  rust.commands.undo_task = () => ({ restored: 1, failed: [], unsure: [] });
+  await ui.undo(undos(ui)[0]);
+  expect(called("undo_task").map((a) => a.task)).toEqual([1, 1]);
+  expect(undos(ui)).toEqual([]);
+});
+
+it("offers what could not be undone again after a restart, until the user gives up", async () => {
+  rust.commands.undo_offers = () => [
+    { task: 1, chat: "B", count: 1, unsure: [], failed: ["a.txt"] },
+    { task: 2, chat: "C", count: 3, unsure: [], failed: [] },
+  ];
+  const ui = await open();
+  await vi.waitFor(() => expect(undos(ui)).toHaveLength(2));
+  expect(ui.entries[0].text).toContain("a.txt");
+  expect(undos(ui)).toMatchObject([{ task: 1, retry: true }, { task: 2, retry: false }]);
+  await ui.giveUp(undos(ui)[0]);
+  expect(called("give_up_undo")).toEqual([{ task: 1 }]);
+  expect(undos(ui)).toMatchObject([{ task: 2 }]);
+});
+
+it("keeps the undo button when undoing breaks off", async () => {
+  const ui = await open();
+  rust.commands.complete = () => reply(...(called("move_file").length ? [say("done")] : [use("move_file", { from: "a.txt", to: "b.txt" })]));
+  await send(ui, "move it");
+  rust.commands.undo_task = () => Promise.reject("broken");
+  await ui.undo(undos(ui)[0]);
+  expect(undos(ui)).toHaveLength(1);
+  expect(ui.entries.at(-1).text).toContain("broken");
 });

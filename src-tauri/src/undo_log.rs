@@ -18,14 +18,16 @@ enum State {
     Started,
     Known(Found),
     Undoing,
-    // Undone, or reported to the user as impossible to undo.
+    // The undo didn't work. Stays until it does or the user gives up on it.
+    Failed(Found),
+    // Undone, given up, or reported to the user as uncertain.
     Closed,
 }
 
 impl State {
     // Is there something to undo or to tell the user?
     fn open(self) -> bool {
-        matches!(self, State::Known(Found::Done | Found::Half | Found::Unsure))
+        matches!(self, State::Known(Found::Done | Found::Half | Found::Unsure) | State::Failed(_))
     }
 }
 
@@ -65,12 +67,22 @@ pub struct Last {
     pub count: usize,
     // Files of steps that may or may not have happened.
     pub unsure: Vec<String>,
+    // Files an earlier undo could not restore. If there are any, `count` is their number.
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Failure {
+    pub path: String,
+    // Where it was before the task.
+    pub origin: PathBuf,
+    pub code: &'static str,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct Undone {
     pub restored: usize,
-    pub failed: Vec<String>,
+    pub failed: Vec<Failure>,
     pub unsure: Vec<String>,
 }
 
@@ -88,7 +100,11 @@ fn read(text: &str) -> Vec<Item> {
     // Skips lines that don't parse, such as one cut off by a crash.
     for line in text.lines().filter_map(|l| serde_json::from_str(l).ok()) {
         match line {
-            Line::Item(item) => items.push(item),
+            // Written again when it changed; the last one counts.
+            Line::Item(item) => match items.iter_mut().find(|i| i.n == item.n) {
+                Some(known) => *known = item,
+                None => items.push(item),
+            },
             Line::State(n, state) => {
                 if let Some(item) = items.iter_mut().find(|i| i.n == n) {
                     item.state = state;
@@ -100,8 +116,9 @@ fn read(text: &str) -> Vec<Item> {
 }
 
 impl Log {
-    // Finds out how the last run ended and keeps its last task that can be undone; backups of
-    // earlier ones go, so they don't pile up. Those files are still in the trash.
+    // Finds out how the last run ended and keeps its last task that can be undone, and whatever
+    // could not be undone when the user tried; other backups go, so they don't pile up. Those
+    // files are still in the trash.
     pub fn open(dir: &Path) -> Log {
         let mut log = Log { dir: dir.into(), items: Vec::new(), next: 1, task: 0, chat: String::new() };
         let text = match fs::read(log.file()) {
@@ -118,10 +135,12 @@ impl Log {
                 _ => continue,
             };
             item.change.clean_up();
-            item.state = State::Known(found);
+            // An undo that broke off counts as failed, so it can be tried again.
+            let retry = item.state == State::Undoing && matches!(found, Found::Done | Found::Half);
+            item.state = if retry { State::Failed(found) } else { State::Known(found) };
         }
         let last = items.iter().filter(|i| i.state.open()).map(|i| i.task).max();
-        items.retain(|i| Some(i.task) == last && i.state != State::Closed);
+        items.retain(|i| matches!(i.state, State::Failed(_)) || (Some(i.task) == last && i.state != State::Closed));
         log.items = items;
         if log.rewrite().is_ok() {
             log.drop_old_backups();
@@ -208,13 +227,36 @@ impl Log {
         result
     }
 
-    // The newest task with something to undo or to report.
-    pub fn last(&self) -> Option<Last> {
-        let last = self.items.iter().filter(|i| i.state.open()).max_by_key(|i| i.task)?;
-        let (unsure, sure): (Vec<&Item>, Vec<&Item>) =
-            self.items.iter().filter(|i| i.task == last.task && i.state.open()).partition(|i| i.state == State::Known(Found::Unsure));
-        let unsure = unsure.iter().map(|i| i.change.name().to_string()).collect();
-        Some(Last { task: last.task, chat: last.chat.clone(), count: sure.len(), unsure })
+    // The newest task with something to undo or to report, after older ones whose undo has failed.
+    pub fn offers(&self) -> Vec<Last> {
+        let mut offers: Vec<Last> = Vec::new();
+        for item in self.items.iter().filter(|i| i.state.open()) {
+            if offers.last().is_none_or(|o| o.task != item.task) {
+                offers.push(Last { task: item.task, chat: item.chat.clone(), count: 0, unsure: Vec::new(), failed: Vec::new() });
+            }
+            let offer = offers.last_mut().unwrap();
+            let name = item.change.name().to_string();
+            match item.state {
+                State::Known(Found::Unsure) => offer.unsure.push(name),
+                State::Failed(_) => {
+                    offer.count += 1;
+                    offer.failed.push(name);
+                }
+                _ => offer.count += 1,
+            }
+        }
+        let newest = offers.last().map(|o| o.task);
+        offers.retain(|o| Some(o.task) == newest || !o.failed.is_empty());
+        offers
+    }
+
+    // The user no longer wants what could not be undone. Its backups go at the next start.
+    pub fn give_up(&mut self, task: u64) {
+        for i in 0..self.items.len() {
+            if self.items[i].task == task && matches!(self.items[i].state, State::Failed(_)) {
+                self.note(i, State::Closed);
+            }
+        }
     }
 
     // Undoes a task, newest change first.
@@ -222,8 +264,9 @@ impl Log {
         let mut result = Undone::default();
         let doubtful: Vec<Change> =
             self.items.iter().filter(|i| i.task == task && i.state == State::Known(Found::Unsure)).map(|i| i.change.clone()).collect();
+        let mut stuck: Vec<Change> = Vec::new();
         for i in (0..self.items.len()).rev().filter(|&i| self.items[i].task == task).collect::<Vec<_>>() {
-            let State::Known(found) = self.items[i].state else { continue };
+            let (State::Known(found) | State::Failed(found)) = self.items[i].state else { continue };
             let change = self.items[i].change.clone();
             let name = change.name().to_string();
             if found == Found::NotDone {
@@ -233,19 +276,42 @@ impl Log {
                 if !result.unsure.contains(&name) {
                     result.unsure.push(name);
                 }
+            } else if stuck.iter().any(|s| s.overlaps(&change)) {
+                // A later step on the same file has to be undone first.
+                result.failed.push(Failure { path: name, origin: change.origin().into(), code: "WAITS" });
+                stuck.push(change);
+                self.note(i, State::Failed(found));
+                continue;
             } else {
                 self.note(i, State::Undoing);
                 step("undo-planned");
                 let undone = change.undo(access, found == Found::Half);
                 step("undo-performed");
                 match undone {
-                    Ok(()) => result.restored += 1,
-                    Err(_) => result.failed.push(name),
+                    Ok(()) => {
+                        result.restored += 1;
+                        self.follow(i, &change);
+                    }
+                    Err(e) => {
+                        result.failed.push(Failure { path: name, origin: change.origin().into(), code: e.code });
+                        let found = if change.half_undone() { Found::Half } else { found };
+                        stuck.push(change);
+                        self.note(i, State::Failed(found));
+                        continue;
+                    }
                 }
             }
             self.note(i, State::Closed);
         }
         result
+    }
+
+    fn follow(&mut self, before: usize, undone: &Change) {
+        for i in 0..before {
+            if self.items[i].change.follow(undone) {
+                let _ = self.append(&LineRef::Item(&self.items[i]), false);
+            }
+        }
     }
 }
 
