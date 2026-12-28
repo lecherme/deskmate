@@ -18,6 +18,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      # The only place where the macOS-only code is tested automatically.
+      - run: npm test
+      - run: npm run typecheck
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: npm run tauri build -- --bundles dmg
       - uses: actions/upload-artifact@v4
         with:
