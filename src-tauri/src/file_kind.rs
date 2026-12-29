@@ -1,6 +1,12 @@
 // Works out what a file really is from its contents. Names can't be trusted: people rename
 // files, and an ".xls" exported by a website is often a web page.
 
+pub const WORD: &str = "a Word document (docx)";
+pub const EXCEL: &str = "an Excel workbook (xlsx)";
+pub const PDF: &str = "a PDF document";
+pub const LOCKED: &str = "an Office file locked with a password";
+pub const BROKEN: &str = "a damaged or incomplete file (Word, Excel, PowerPoint or ZIP)";
+
 // None means nothing here recognised it; it may still be plain text.
 pub fn kind_of(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(b"PK\x03\x04") {
@@ -11,7 +17,7 @@ pub fn kind_of(b: &[u8]) -> Option<&'static str> {
     }
     let ftyp = |brands: &[&[u8; 4]]| b.get(4..8) == Some(b"ftyp") && brands.iter().any(|x| b.get(8..12) == Some(&x[..]));
     Some(match b {
-        _ if b.starts_with(b"%PDF-") => "a PDF document",
+        _ if b.starts_with(b"%PDF-") => PDF,
         _ if b.starts_with(b"{\\rtf") => "an RTF document",
         _ if b.starts_with(b"\x89PNG\r\n\x1a\n") => "a PNG image",
         _ if b.starts_with(b"\xFF\xD8\xFF") => "a JPEG image",
@@ -28,10 +34,14 @@ pub fn kind_of(b: &[u8]) -> Option<&'static str> {
 
 fn zip_kind(names: &[&[u8]]) -> &'static str {
     let has = |n: &str| names.contains(&n.as_bytes());
-    if has("word/document.xml") {
-        "a Word document (docx)"
-    } else if has("xl/workbook.xml") || has("xl/workbook.bin") {
-        "an Excel workbook (xlsx)"
+    if names.is_empty() {
+        BROKEN
+    } else if has("word/document.xml") {
+        WORD
+    } else if has("xl/workbook.xml") {
+        EXCEL
+    } else if has("xl/workbook.bin") {
+        "an Excel workbook in the binary format (xlsb)"
     } else if has("ppt/presentation.xml") {
         "a PowerPoint presentation (pptx)"
     } else {
@@ -62,7 +72,7 @@ fn ole_kind(b: &[u8]) -> &'static str {
         b.windows(wide.len()).any(|w| w == wide)
     };
     if has("EncryptedPackage") {
-        "an Office file locked with a password"
+        LOCKED
     } else if has("WordDocument") {
         "an old Word document (doc)"
     } else if has("PowerPoint Document") {
@@ -143,7 +153,7 @@ mod tests {
         let mut bad = whole;
         let n = bad.len();
         bad[n - 6..n - 2].fill(0xff);
-        assert_eq!(kind_of(&bad), Some("a ZIP archive"));
+        assert_eq!(kind_of(&bad), Some(BROKEN));
     }
 
     // Checks real files without printing their names or contents:

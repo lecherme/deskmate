@@ -18,12 +18,12 @@ export const fsSpecs = {
   },
   read_file: {
     name: "read_file",
-    description: `Read a text file. Returns at most ${MAX_LINES} lines; use offset to page through longer files.`,
+    description: `Read a text file. The desktop app also reads Word (docx), Excel (xlsx) and PDF files. Returns at most ${MAX_LINES} lines or ${MAX_CHARS} characters; use offset to page through longer files.`,
     input_schema: {
       type: "object",
       properties: {
         path: { type: "string" },
-        offset: { type: "integer", description: "1-based line to start from. Default 1." },
+        offset: { type: "integer", description: "1-based line to start from; for a PDF, the page. Default 1." },
       },
       required: ["path"],
     },

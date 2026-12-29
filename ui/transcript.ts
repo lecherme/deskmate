@@ -45,6 +45,15 @@ function detailOf(name: string, result: { content: string; is_error?: boolean })
   return name === "list_dir" || name === "read_file" ? result.content : "";
 }
 
+// The part of a long document that was read, going by the last line of the result.
+function partOf(content: string): string {
+  const last = content.slice(content.lastIndexOf("\n") + 1);
+  const pages = last.match(/^\[pages (\d+)-(\d+) of (\d+)/);
+  if (pages) return `（第 ${pages[1]}–${pages[2]} 页，共 ${pages[3]} 页）`;
+  const lines = last.match(/^\[lines (\d+)-(\d+) of (\d+)(?:, up to sheet \d+ of \d+: (.+?)(?:, hidden)?; )?/);
+  return lines ? `（第 ${lines[1]}–${lines[2]} 行，共 ${lines[3]} 行${lines[4] ? `，读到工作表「${lines[4]}」` : ""}）` : "";
+}
+
 // Rust logs one undoable change for each successful call of these.
 const CHANGES = new Set(["write_file", "move_file", "delete_file"]);
 
@@ -71,6 +80,7 @@ export function show(entries: Entry[], m: Message, folders: Folder[]): number {
       const code = result.is_error ? JSON.parse(result.content).error.code : "";
       step.state = !code ? "ok" : code === "DENIED" ? "denied" : code === "STOPPED" ? "stopped" : code === "PLAN_MODE" ? "planned" : code === "INTERRUPTED" ? "interrupted" : "failed";
       step.detail = step.state === "ok" || step.state === "failed" ? detailOf(step.name, result) : "";
+      if (step.name === "read_file" && step.state === "ok") step.label += partOf(result.content);
       if (CHANGES.has(step.name) && step.state === "ok") changed++;
     }
   }
