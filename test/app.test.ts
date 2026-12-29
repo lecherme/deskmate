@@ -209,6 +209,7 @@ it("doesn't act on orders written in a document: deleting still needs the user",
 
 it.each([
   ["[pages 1-12 of 80; call again with offset=13 for more]", "（第 1–12 页，共 80 页）"],
+  ["[pages 3-3 of 80; this is the end]", "（第 3 页，共 80 页）"],
   ["[lines 1-400 of 1003, up to sheet 1 of 2: 流水; call again with offset=401 for more]", "（第 1–400 行，共 1003 行，读到工作表「流水」）"],
   ["[lines 401-800 of 1000; call again with offset=801 for more]", "（第 401–800 行，共 1000 行）"],
   ["the end", ""],

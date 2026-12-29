@@ -62,6 +62,13 @@ it("says what it could not read instead of leaving it out", async () => {
   expect(digits).toContain("共 ������ 元。");
 });
 
+it("doesn't call a PDF a scan when the app's own character tables fail to load", async () => {
+  vi.stubGlobal("fetch", async () => { throw new Error("gone"); });
+  expect(await code(read("no-font.pdf"))).toBe("TOOL_FAILED");
+  vi.stubGlobal("fetch", async () => new Response("not found", { status: 404 }));
+  expect(await code(read("no-font.pdf"))).toBe("TOOL_FAILED");
+});
+
 it("gives up on a PDF that takes forever", async () => {
   const data = await doc("no-font.pdf");
   await read("no-font.pdf"); // loads pdf.js first, so only the reading below is held up

@@ -266,10 +266,13 @@ fn excel(bytes: &[u8]) -> Lines {
         let mut cells = book.worksheet_cells_reader(&sheet.name).map_err(damaged)?;
         let mut last = None;
         while let Some(c) = cells.next_cell_with_formula().map_err(damaged)? {
-            let value = match (value(&c.value), c.formula) {
-                (Some(v), _) => v,
+            // Every formula is shown with its cell. Without that, models took a missing result, or
+            // the formula next to it, for that of the cell before.
+            let value = match (value(&c.value), c.formula.map(|f| short(&f))) {
+                (Some(v), None) => v,
+                (Some(v), Some(f)) => format!("{v} (result of ={f})"),
                 // The program that wrote the file didn't calculate it.
-                (None, Some(f)) => format!("(result not saved in the file; formula: ={f})"),
+                (None, Some(f)) => format!("(result of ={f} is not saved in the file)"),
                 (None, None) => continue,
             };
             let text = format!("{}{}: {value}", name(c.pos), merged.get(&c.pos).map_or(String::new(), |d| format!(" (merged {})", area(d))));
@@ -326,6 +329,13 @@ fn value(v: &DataRef) -> Option<String> {
     })
 }
 
+fn short(formula: &str) -> String {
+    match formula.char_indices().nth(60) {
+        Some((cut, _)) => cell_text(&formula[..cut]) + "...",
+        None => cell_text(formula),
+    }
+}
+
 fn cell_text(s: &str) -> String {
     one_line(s).replace('|', "\\|")
 }
@@ -378,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_every_sheet_with_results_instead_of_formulas() {
+    fn reads_every_sheet_with_the_results_of_formulas() {
         assert_eq!(
             read("sales.xlsx").unwrap(),
             [
@@ -387,7 +397,7 @@ mod tests {
                 "A2: 地区 | B2: 月份 | C2: 金额 | D2: 日期 | E2: 占比",
                 "A3 (merged A3:A4): 华东 | B3: 一月 | C3: 40000 | D3: 2026-01-31 | E3: 0.3",
                 "B4: 二月 | C4: 35500.5 | D4: 2026-02-28 09:30:00 | E4: 0.25",
-                "C5: 75500.5 | D5: (result not saved in the file; formula: =C5*2) | E5: 达标",
+                r#"C5: 75500.5 (result of =SUM(C3:C4)) | D5: (result of =C5*2 is not saved in the file) | E5: 达标 (result of =IF(C5>0,"达标","未达标"))"#,
                 "B7: 两行 文字 | C7: 00123",
                 "XFD9: 很远的格子",
                 "[sheet 2 of 3: 空表]",

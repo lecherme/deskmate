@@ -28,7 +28,7 @@ function moveText(from: string, to: string): string {
 }
 
 function describe(name: string, input: any, folders: Folder[]): string {
-  const path = short(String(input?.path ?? "."), folders);
+  const path = short(String(input?.path || "."), folders);
   const from = short(String(input?.from), folders), to = short(String(input?.to), folders);
   switch (name) {
     case "list_dir": return path === "." ? "看看工作文件夹" : `看看文件夹 ${path}`;
@@ -49,7 +49,8 @@ function detailOf(name: string, result: { content: string; is_error?: boolean })
 function partOf(content: string): string {
   const last = content.slice(content.lastIndexOf("\n") + 1);
   const pages = last.match(/^\[pages (\d+)-(\d+) of (\d+)/);
-  if (pages) return `（第 ${pages[1]}–${pages[2]} 页，共 ${pages[3]} 页）`;
+  const range = pages && (pages[1] === pages[2] ? pages[1] : `${pages[1]}–${pages[2]}`);
+  if (pages) return `（第 ${range} 页，共 ${pages[3]} 页）`;
   const lines = last.match(/^\[lines (\d+)-(\d+) of (\d+)(?:, up to sheet \d+ of \d+: (.+?)(?:, hidden)?; )?/);
   return lines ? `（第 ${lines[1]}–${lines[2]} 行，共 ${lines[3]} 行${lines[4] ? `，读到工作表「${lines[4]}」` : ""}）` : "";
 }

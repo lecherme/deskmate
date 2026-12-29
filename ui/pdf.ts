@@ -8,28 +8,45 @@ import workerSrc from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 // Chinese PDFs often name a font without including it; these tables then turn its codes into text.
 const cmaps = import.meta.glob<string>("../node_modules/pdfjs-dist/cmaps/*.bcmap", { query: "?url&no-inline", import: "default", eager: true });
 
-class CMaps {
-  async fetch({ name }: { name: string }) {
-    const url = cmaps[`../node_modules/pdfjs-dist/cmaps/${name}.bcmap`];
-    if (!url) throw new Error(`No character table ${name}`);
-    return { cMapData: new Uint8Array(await (await fetch(url)).arrayBuffer()), isCompressed: true };
-  }
-}
+// pdf.js carries on without a table it can't get, and the text is then just missing. `failed`
+// keeps that from passing for a scan.
+const tables = (failed: (name: string) => void) =>
+  class {
+    async fetch({ name }: { name: string }) {
+      try {
+        const res = await fetch(cmaps[`../node_modules/pdfjs-dist/cmaps/${name}.bcmap`]);
+        if (!res.ok) throw new Error(`Status ${res.status}`);
+        return { cMapData: new Uint8Array(await res.arrayBuffer()), isCompressed: true };
+      } catch (e) {
+        failed(name);
+        throw e;
+      }
+    }
+  };
 
 export const MAX_SECONDS = 60;
 
 const damaged = () => new ToolError("DAMAGED", "The PDF is damaged or incomplete, so nothing was read", "Tell the user, and don't guess what is in it.");
 
+const unreadable = (table: string) =>
+  new ToolError("TOOL_FAILED", `The app could not load the character table ${table}, which this PDF needs`, "Tell the user the app failed to read it. The file itself may be fine; don't call it a scan or damaged.");
+
 // `from` is the first page to read. Returns whole pages, as many as fit.
 export async function readPdf(data: Uint8Array, path: string, from = 1): Promise<string> {
   pdfjs.GlobalWorkerOptions.workerSrc ||= workerSrc;
-  const loading = pdfjs.getDocument({ data, CMapReaderFactory: CMaps, useWorkerFetch: false, isEvalSupported: false, verbosity: 0 });
+  let missing = "";
+  const loading = pdfjs.getDocument({ data, CMapReaderFactory: tables((name) => (missing = name)), useWorkerFetch: false, isEvalSupported: false, verbosity: 0 });
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new ToolError("TIMEOUT", `Reading the PDF took over ${MAX_SECONDS} seconds, so it was stopped`, "Tell the user.")), MAX_SECONDS * 1000);
   });
   try {
-    return await Promise.race([pages(loading, path, Math.max(1, from)), timeout]);
+    const text = await Promise.race([pages(loading, path, Math.max(1, from)), timeout]);
+    if (missing) throw unreadable(missing);
+    return text;
+  } catch (e) {
+    if (missing) throw unreadable(missing);
+    throw e;
   } finally {
     clearTimeout(timer!);
     void loading.destroy();
