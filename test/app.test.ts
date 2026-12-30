@@ -161,6 +161,87 @@ it("says what could not be undone, and lets the user try again or give up", asyn
   expect(undos(ui)).toEqual([]);
 });
 
+const lost = (path: string) => ({ path, origin: `/w/${path}`, code: "CHANGED" });
+const saved = (ui: any) => called("append_chat").filter((r) => r.id === ui.chatId).map((r) => r.record);
+const lastSent = () => called("complete").at(-1).body.messages.at(-1).content as string;
+
+// After one task that moved a file, with an undo button.
+async function moved() {
+  const ui = await open();
+  rust.commands.complete = () => reply(...(called("move_file").length ? [say("done")] : [use("move_file", { from: "a.txt", to: "m/a.txt" })]));
+  await send(ui, "move it");
+  return ui;
+}
+
+it.each([
+  { name: "all", result: { restored: 2, failed: [], unsure: [] }, shown: "已撤销 2 处改动。", told: ["undid 2"], not: ["could not", "no changes were undone"] },
+  { name: "some", result: { restored: 2, failed: [lost("b.txt")], unsure: [] }, shown: "已撤销 2 处改动，还有 1 处没能还原。", told: ["undid 2", "could not", "b.txt"], not: ["no changes were undone"] },
+  { name: "none", result: { restored: 0, failed: [lost("b.txt")], unsure: [] }, shown: "没能还原，一处也没成功。", told: ["no changes were undone", "b.txt"], not: ["undid"] },
+  { name: "uncertain", result: { restored: 1, failed: [], unsure: ["c.txt"] }, shown: "已撤销 1 处改动，还有 1 处说不准。", told: ["undid 1", "uncertain", "c.txt"], not: ["could not"] },
+])("tells the user and the model what an undo really did: $name", async ({ result, shown, told, not }) => {
+  let ui = await moved();
+  rust.commands.undo_task = () => result;
+  await ui.undo(undos(ui)[0]);
+  expect(ui.entries.some((e: any) => e.kind === "assistant" && e.text === shown)).toBe(true);
+  const records = saved(ui);
+  await send(ui, "go on");
+  const live = lastSent();
+  for (const t of told) expect(live).toContain(t);
+  for (const t of not) expect(live).not.toContain(t);
+  expect(live.endsWith("\n\ngo on")).toBe(true);
+  expect(ui.entries.findLast((e: any) => e.kind === "user").text).toBe("go on");
+
+  // The same after the chat is opened again.
+  unmount();
+  rust.calls = [];
+  ui = await open();
+  rust.commands.read_chat = () => records;
+  rust.commands.complete = () => reply(say("ok"));
+  await ui.openChat(chatB);
+  expect(ui.entries.at(-1).text).toBe(shown);
+  await send(ui, "go on");
+  expect(lastSent()).toBe(live);
+});
+
+it("still tells the model what an undo did when trying the rest again fails", async () => {
+  const ui = await moved();
+  rust.commands.undo_task = () => ({ restored: 2, failed: [lost("b.txt")], unsure: [] });
+  await ui.undo(undos(ui)[0]);
+  rust.commands.undo_task = () => ({ restored: 0, failed: [lost("b.txt")], unsure: [] });
+  await ui.undo(undos(ui)[0]);
+  await ui.undo(undos(ui)[0]);
+  await send(ui, "go on");
+  expect(lastSent()).toContain("undid 2");
+  expect(lastSent().match(/no changes were undone/g)).toHaveLength(1);
+});
+
+it("opens chats from before the undo notes were saved", async () => {
+  const ui = await open();
+  rust.commands.read_chat = () => [chatB.meta, { type: "message", role: "user", content: "hi" }, { type: "undo", text: "没能还原。" }];
+  await ui.openChat(chatB);
+  await send(ui, "go on");
+  expect(lastSent()).toContain("no changes were undone");
+});
+
+it("says in plain words that a file changed after the user agreed, and asks again", async () => {
+  const ui = await open();
+  const answers = [reply(use("delete_file", { path: "a.txt" })), reply(use("delete_file", { path: "a.txt" })), reply(say("ok"))];
+  rust.commands.complete = () => answers.shift();
+  rust.commands.file_id = () => String(called("delete_file").length);
+  rust.commands.delete_file = ({ approved }) => (approved === "0" ? Promise.reject({ code: "CHANGED", message: "not the one", hint: null }) : "ok");
+  const sending = send(ui, "delete a.txt");
+  await vi.waitFor(() => expect(ui.asks).toHaveLength(1));
+  ui.answer(true);
+  await vi.waitFor(() => expect(called("delete_file")).toHaveLength(1));
+  await vi.waitFor(() => expect(ui.asks).toHaveLength(1));
+  const step = ui.entries.find((e: any) => e.kind === "step");
+  ui.answer(true);
+  await sending;
+  expect([step.state, step.detail]).toEqual(["changed", ""]);
+  expect(ui.STATE[step.state].text).toContain("重新确认");
+  expect(called("delete_file").map((a) => a.approved)).toEqual(["0", "1"]);
+});
+
 it("offers what could not be undone again after a restart, until the user gives up", async () => {
   rust.commands.undo_offers = () => [
     { task: 1, chat: "B", count: 1, unsure: [], failed: ["a.txt"] },

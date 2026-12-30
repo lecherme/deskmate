@@ -1,5 +1,6 @@
 use super::*;
 use crate::access::Folder;
+use crate::fs_tools::{disk, file_id};
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
@@ -62,7 +63,7 @@ impl Fixture {
         assert!(!out.status.success(), "{job} never got to {point}");
     }
     fn backups(&self) -> Vec<PathBuf> {
-        fs::read_dir(self.base.join("data/backups")).unwrap().map(|e| e.unwrap().path()).collect()
+        fs::read_dir(self.base.join("data/backups")).into_iter().flatten().map(|e| e.unwrap().path()).collect()
     }
     fn undo_last(&self) -> Undone {
         let mut log = self.open();
@@ -74,6 +75,13 @@ impl Fixture {
 impl Log {
     fn last(&self) -> Option<Last> {
         self.offers().pop()
+    }
+    // With the user's approval for the file that is there.
+    fn put(&mut self, a: &Access, path: &str, content: &str) -> Result<(), ToolError> {
+        self.write(a, path, content, file_id(a, path)?.as_deref())
+    }
+    fn remove(&mut self, a: &Access, path: &str) -> Result<(), ToolError> {
+        self.delete(a, path, file_id(a, path)?.as_deref())
     }
 }
 
@@ -91,9 +99,9 @@ fn child(base: &Path, job: &str) -> Command {
 
 fn act(log: &mut Log, a: &Access, job: &str) {
     match job {
-        "new" => log.write(a, "n/new.txt", "N").unwrap(),
-        "replace" => log.write(a, "a.txt", "second").unwrap(),
-        "delete" => log.delete(a, "a.txt").unwrap(),
+        "new" => log.put(a, "n/new.txt", "N").unwrap(),
+        "replace" => log.put(a, "a.txt", "second").unwrap(),
+        "delete" => log.remove(a, "a.txt").unwrap(),
         "move" => log.move_file(a, "a.txt", "m/a.txt").unwrap(),
         _ => panic!("{job}"),
     }
@@ -110,7 +118,7 @@ fn child_process() {
     if job == "many" {
         for i in 0.. {
             log.move_file(&a, &format!("many/{i}.txt"), &format!("moved/{i}.txt")).unwrap();
-            log.write(&a, &format!("keep/{i}.txt"), "changed").unwrap();
+            log.put(&a, &format!("keep/{i}.txt"), "changed").unwrap();
         }
     }
     std::env::set_var("CRASH_OFF", "1");
@@ -132,11 +140,11 @@ fn a_task_can_be_undone_after_a_restart() {
     {
         let mut log = f.open();
         log.begin("chat-1");
-        log.write(&f.a, "a.txt", "second").unwrap();
-        log.write(&f.a, "a.txt", "third").unwrap();
-        log.delete(&f.a, "b.txt").unwrap();
+        log.put(&f.a, "a.txt", "second").unwrap();
+        log.put(&f.a, "a.txt", "third").unwrap();
+        log.remove(&f.a, "b.txt").unwrap();
         log.move_file(&f.a, "a.txt", "b.txt").unwrap();
-        log.write(&f.a, "new/n.txt", "N").unwrap();
+        log.put(&f.a, "new/n.txt", "N").unwrap();
     }
     let last = f.open().last().unwrap();
     assert_eq!((last.chat.as_str(), last.count, last.unsure.len()), ("chat-1", 5, 0));
@@ -237,7 +245,7 @@ fn steps_that_lead_to_an_uncertain_file_are_left_alone_too() {
         log.begin("chat-1");
         log.move_file(&f.a, "b.txt", "a2.txt").unwrap();
         log.move_file(&f.a, "a.txt", "k.txt").unwrap();
-        log.write(&f.a, "k.txt", "new").unwrap();
+        log.put(&f.a, "k.txt", "new").unwrap();
     }
     // As if killed before the last step was noted as done, and edited before the restart.
     let file = f.base.join("data/undo.jsonl");
@@ -257,8 +265,8 @@ fn never_overwrites_what_the_user_did_after_the_restart() {
     {
         let mut log = f.open();
         log.begin("chat-1");
-        log.delete(&f.a, "a.txt").unwrap();
-        log.write(&f.a, "b.txt", "draft").unwrap();
+        log.remove(&f.a, "a.txt").unwrap();
+        log.put(&f.a, "b.txt", "draft").unwrap();
     }
     let mut log = f.open();
     fs::write(f.ws.join("a.txt"), "mine").unwrap();
@@ -275,9 +283,9 @@ fn a_restart_keeps_only_the_last_task_that_changed_something() {
     {
         let mut log = f.open();
         let first = log.begin("chat-1");
-        log.delete(&f.a, "a.txt").unwrap();
+        log.remove(&f.a, "a.txt").unwrap();
         let second = log.begin("chat-2");
-        log.delete(&f.a, "b.txt").unwrap();
+        log.remove(&f.a, "b.txt").unwrap();
         log.begin("chat-3"); // only answered a question
         assert_eq!(log.last().unwrap().task, second);
         assert_ne!(first, second);
@@ -289,7 +297,7 @@ fn a_restart_keeps_only_the_last_task_that_changed_something() {
     // New tasks never reuse a number.
     let mut log = f.open();
     log.begin("chat-4");
-    log.delete(&f.a, "b.txt").unwrap();
+    log.remove(&f.a, "b.txt").unwrap();
     assert_eq!(f.open().last().unwrap().chat, "chat-4");
 }
 
@@ -301,7 +309,7 @@ fn within_a_session_older_tasks_can_be_undone_after_newer_ones() {
     let first = log.begin("chat-1");
     log.move_file(&f.a, "a.txt", "c.txt").unwrap();
     let second = log.begin("chat-1");
-    log.write(&f.a, "c.txt", "new").unwrap();
+    log.put(&f.a, "c.txt", "new").unwrap();
     assert_eq!(log.undo(&f.a, second).restored, 1);
     assert_eq!(log.last().unwrap().task, first);
     assert_eq!(log.undo(&f.a, first).restored, 1);
@@ -316,7 +324,7 @@ fn a_line_cut_off_by_a_crash_does_no_harm() {
     {
         let mut log = f.open();
         log.begin("chat-1");
-        log.delete(&f.a, "a.txt").unwrap();
+        log.remove(&f.a, "a.txt").unwrap();
     }
     let file = f.base.join("data/undo.jsonl");
     fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"Item\":{\"n\":").unwrap();
@@ -333,7 +341,7 @@ fn does_nothing_when_the_plan_cannot_be_saved() {
     let file = f.base.join("data/undo.jsonl");
     let _ = fs::remove_file(&file);
     fs::create_dir_all(&file).unwrap(); // can't be opened for writing
-    assert_eq!(log.delete(&f.a, "a.txt").unwrap_err().code, "LOG_FAILED");
+    assert_eq!(log.remove(&f.a, "a.txt").unwrap_err().code, "LOG_FAILED");
     assert_eq!(f.read("a.txt"), "A");
 }
 
@@ -352,7 +360,7 @@ fn a_replaced_file_stays_until_the_old_version_is_ready_to_go_back() {
     let before = f.tree();
     let mut log = f.open();
     let task = log.begin("chat-1");
-    log.write(&f.a, "a.txt", "second").unwrap();
+    log.put(&f.a, "a.txt", "second").unwrap();
     // The backup can't be read for now, or not all of it.
     let backup = f.backups().pop().unwrap();
     fs::rename(&backup, f.base.join("away")).unwrap();
@@ -382,9 +390,9 @@ fn a_failed_undo_can_be_tried_again() {
         let before = f.tree();
         let mut log = f.open();
         let task = log.begin("chat-1");
-        log.delete(&f.a, "docs/d.txt").unwrap();
-        log.write(&f.a, "docs/r.txt", "second").unwrap();
-        log.delete(&f.a, "a.txt").unwrap();
+        log.remove(&f.a, "docs/d.txt").unwrap();
+        log.put(&f.a, "docs/r.txt", "second").unwrap();
+        log.remove(&f.a, "a.txt").unwrap();
         read_only(&f.ws.join("docs"), true);
         let r = log.undo(&f.a, task);
         read_only(&f.ws.join("docs"), false);
@@ -408,8 +416,8 @@ fn steps_before_a_failed_one_wait_for_it() {
     let before = f.tree();
     let mut log = f.open();
     let task = log.begin("chat-1");
-    log.write(&f.a, "a.txt", "second").unwrap();
-    log.write(&f.a, "a.txt", "third").unwrap();
+    log.put(&f.a, "a.txt", "second").unwrap();
+    log.put(&f.a, "a.txt", "third").unwrap();
     log.move_file(&f.a, "a.txt", "c.txt").unwrap();
     log.move_file(&f.a, "b.txt", "a.txt").unwrap();
     fs::write(f.ws.join("b.txt"), "mine").unwrap(); // in the way of the last step's undo
@@ -465,8 +473,8 @@ fn moves_can_be_undone_when_the_backups_are_on_another_disk() {
     let task = log.begin("chat-1");
     log.move_file(&f.a, "a.txt", "m/a.txt").unwrap();
     log.move_file(&f.a, "m/a.txt", "c.txt").unwrap();
-    log.write(&f.a, "c.txt", "second").unwrap();
-    log.delete(&f.a, "c.txt").unwrap();
+    log.put(&f.a, "c.txt", "second").unwrap();
+    log.remove(&f.a, "c.txt").unwrap();
     let r = log.undo(&f.a, task);
     let _ = fs::remove_dir_all(&data);
     assert_eq!((r.restored, failed(&r)), (4, vec![]));
@@ -478,12 +486,12 @@ fn what_could_not_be_undone_outlives_newer_tasks_until_the_user_gives_up() {
     let f = Fixture::new("give-up");
     let mut log = f.open();
     let first = log.begin("chat-1");
-    log.delete(&f.a, "a.txt").unwrap();
+    log.remove(&f.a, "a.txt").unwrap();
     fs::write(f.ws.join("a.txt"), "mine").unwrap();
     let r = log.undo(&f.a, first);
     assert_eq!((r.failed[0].code, r.failed[0].origin.as_path()), ("ALREADY_EXISTS", f.ws.join("a.txt").as_path()));
     log.begin("chat-2");
-    log.delete(&f.a, "b.txt").unwrap();
+    log.remove(&f.a, "b.txt").unwrap();
     drop(log);
     let mut log = f.open();
     let offers = log.offers();
@@ -522,11 +530,11 @@ fn killed_while_trying_again_after_newer_tasks() {
     {
         let mut log = f.open();
         let first = log.begin("chat-1");
-        log.delete(&f.a, "a.txt").unwrap();
+        log.remove(&f.a, "a.txt").unwrap();
         fs::write(f.ws.join("a.txt"), "mine").unwrap();
         log.undo(&f.a, first);
         log.begin("chat-2");
-        log.delete(&f.a, "b.txt").unwrap();
+        log.remove(&f.a, "b.txt").unwrap();
         fs::remove_file(f.ws.join("a.txt")).unwrap();
         // As if killed right after starting on it again.
         log.note(0, State::Undoing);
@@ -544,7 +552,7 @@ fn a_lost_backup_is_never_mistaken_for_a_newer_one() {
         let f = Fixture::new(&format!("lost-backup-{restart}"));
         let mut log = f.open();
         let first = log.begin("chat-1");
-        log.delete(&f.a, "a.txt").unwrap();
+        log.remove(&f.a, "a.txt").unwrap();
         fs::remove_file(f.backups().pop().unwrap()).unwrap();
         assert_eq!(log.undo(&f.a, first).failed[0].code, "NO_BACKUP");
         if restart {
@@ -552,7 +560,7 @@ fn a_lost_backup_is_never_mistaken_for_a_newer_one() {
             log = f.open();
         }
         let second = log.begin("chat-2");
-        log.delete(&f.a, "b.txt").unwrap(); // as long as a.txt
+        log.remove(&f.a, "b.txt").unwrap(); // as long as a.txt
         assert_eq!(log.undo(&f.a, first).failed[0].code, "NO_BACKUP");
         assert!(!f.ws.join("a.txt").exists());
         assert_eq!(log.undo(&f.a, second).restored, 1);
@@ -565,7 +573,7 @@ fn a_backup_with_other_contents_is_not_restored() {
     let f = Fixture::new("other-backup");
     let mut log = f.open();
     let task = log.begin("chat-1");
-    log.write(&f.a, "a.txt", "second").unwrap();
+    log.put(&f.a, "a.txt", "second").unwrap();
     let backup = f.backups().pop().unwrap();
     fs::remove_file(&backup).unwrap();
     fs::write(&backup, "X").unwrap(); // the right length
@@ -581,7 +589,7 @@ fn backups_of_an_older_version_can_still_be_restored() {
     {
         let mut log = f.open();
         log.begin("chat-1");
-        log.write(&f.a, "a.txt", "second").unwrap();
+        log.put(&f.a, "a.txt", "second").unwrap();
     }
     let backup = f.backups().pop().unwrap();
     fs::remove_file(&backup).unwrap();
@@ -596,7 +604,6 @@ fn backups_of_an_older_version_can_still_be_restored() {
 
 #[test]
 fn killed_on_a_disk_without_links() {
-    use crate::fs_tools::disk;
     for (job, points) in [
         ("new", &["temp", "no-link", "performed"][..]),
         ("replace", &["temp", "backed-up", "trashed", "no-link", "performed"]),
@@ -620,11 +627,10 @@ fn killed_on_a_disk_without_links() {
 // The child can't move safely either, so this doesn't use its moves.
 #[test]
 fn a_copy_that_broke_off_can_be_tried_again() {
-    use crate::fs_tools::disk;
     let f = Fixture::new("broken-copy");
     let mut log = f.open();
     log.begin("chat-1");
-    log.delete(&f.a, "a.txt").unwrap();
+    log.remove(&f.a, "a.txt").unwrap();
     // As if killed while copying it back.
     log.note(0, State::Undoing);
     drop(log);
@@ -644,8 +650,59 @@ fn a_backup_that_was_changed_in_place_is_not_restored() {
     let f = Fixture::new("changed-backup");
     let mut log = f.open();
     let task = log.begin("chat-1");
-    log.delete(&f.a, "a.txt").unwrap();
+    log.remove(&f.a, "a.txt").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(f.backups().pop().unwrap(), "X").unwrap();
     assert_eq!(log.undo(&f.a, task).failed[0].code, "NO_BACKUP");
+}
+
+// Other programs don't wait: a sync tool may replace the file, an editor may save it.
+#[test]
+fn a_file_that_changed_after_the_user_agreed_is_left_alone() {
+    for job in ["write", "delete"] {
+        for point in ["approved", "planned", "temp", "backed-up"] {
+            for replaced in [true, false] {
+                if job == "delete" && point == "temp" {
+                    continue; // it has no such step
+                }
+                let f = Fixture::new(&format!("swap-{job}-{point}-{replaced}"));
+                let mut log = f.open();
+                let task = log.begin("chat-1");
+                let approved = file_id(&f.a, "a.txt").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20)); // so the edit has a later date
+                let (file, other) = (f.ws.join("a.txt"), f.base.join("other"));
+                disk::when(point, move || {
+                    // As long as before.
+                    if replaced {
+                        fs::write(&other, "X").unwrap();
+                        fs::rename(&other, &file).unwrap();
+                    } else {
+                        fs::write(&file, "X").unwrap();
+                    }
+                });
+                let r = match job {
+                    "write" => log.write(&f.a, "a.txt", "new", approved.as_deref()),
+                    _ => log.delete(&f.a, "a.txt", approved.as_deref()),
+                };
+                let at = format!("{job} at {point}, replaced: {replaced}");
+                assert!(f.ws.join("a.txt").exists(), "{at}");
+                assert_eq!((f.read("a.txt").as_str(), r.map_err(|e| e.code)), ("X", Err("CHANGED")), "{at}");
+                assert_eq!((f.files().len(), f.backups().len()), (2, 0), "{at}");
+                assert_eq!(log.undo(&f.a, task).restored, 0, "{at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_that_appears_where_none_was_is_not_replaced_without_asking() {
+    for point in ["approved", "planned", "temp"] {
+        let f = Fixture::new(&format!("appears-{point}"));
+        let mut log = f.open();
+        log.begin("chat-1");
+        let file = f.ws.join("new.txt");
+        disk::when(point, move || fs::write(file, "mine").unwrap());
+        let r = log.write(&f.a, "new.txt", "N", None);
+        assert_eq!((f.read("new.txt").as_str(), r.map_err(|e| e.code)), ("mine", Err("CHANGED")), "{point}");
+    }
 }

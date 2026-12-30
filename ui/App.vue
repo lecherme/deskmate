@@ -5,12 +5,12 @@ import type { ApprovalRequest, Mode, RunStatus } from "../src/core/loop.js";
 import { repairHistory } from "../src/core/history.js";
 import type { Message } from "../src/core/types.js";
 import { runTask } from "./agent.js";
-import { foldersNote, GO_NOTE, UNDO_NOTE, type Folder } from "./notes.js";
+import { foldersNote, GO_NOTE, UNDO_NOTE, undoNote, type Folder } from "./notes.js";
 import { hasPastedKey, hideKeys, isKeyTalk } from "./key-talk.js";
 import { deleteChat, listChats, readChat, saveRecord, type ChatInfo, type ChatRecord } from "./chats.js";
 import Markdown from "./Markdown.vue";
 import Sidebar from "./Sidebar.vue";
-import { explain, type Offer, type Undone } from "./undo-talk.js";
+import { explain, outcome, type Offer, type Undone } from "./undo-talk.js";
 import { short, show, type Entry, type State, type Undo } from "./transcript.js";
 
 type Ask = { id: string; verb: string; file: string; what: string; content?: string; checked: boolean };
@@ -38,7 +38,7 @@ const stopping = ref(false);
 const inbox = ref<string[]>([]); // sent while it works, not yet seen by the model
 const planFirst = ref(false); // the 先出计划 switch
 const planReady = ref(false); // the last answer is a plan the user can start
-let undoNote = ""; // UNDO_NOTE after an undo, until the next message carries it
+let undoNotes = ""; // what undos did, until the next message carries it
 const chats = ref<ChatInfo[]>([]);
 const chatId = ref(""); // empty until the first message creates the file
 const chatFolder = ref<Pick<Folder, "path" | "name">>({ path: "", name: "" });
@@ -53,6 +53,7 @@ const STATE: Record<State, { icon: string; text: string }> = {
   denied: { icon: "–", text: "按你的意思跳过了" },
   stopped: { icon: "–", text: "停止了，没有做" },
   planned: { icon: "–", text: "先不做，只写进计划" },
+  changed: { icon: "!", text: "没有动：这个文件在动手前变了。要继续的话，需要你重新确认" },
   interrupted: { icon: "–", text: "先没做，等它看完你的新消息" },
 };
 const STOPPED: Record<Exclude<RunStatus, "done" | "stopped">, string> = {
@@ -111,16 +112,16 @@ async function undo(entry: Undo) {
     await add({ kind: "notice", text: `撤销没有完成，可以再试一次：${e}` });
   });
   if (!undone) return;
-  const { restored, failed, unsure } = undone;
-  const text = restored ? `已撤销 ${restored} 处改动。` : "没能还原。";
+  const { failed, unsure } = undone;
+  const text = outcome(undone), note = undoNote(undone);
   if (entry.count) {
     await add({ kind: "assistant", text });
     if (entry.chat === chatId.value) {
-      undoNote = UNDO_NOTE;
-      await save({ type: "undo", text });
+      tellUndo(note);
+      await save({ type: "undo", text, note });
     } else if (chats.value.some((c) => c.id === entry.chat)) {
       // Offered on the start screen: the chat it belongs to learns of it when it is opened.
-      await saveRecord(entry.chat, { type: "undo", text }).catch(() => {});
+      await saveRecord(entry.chat, { type: "undo", text, note }).catch(() => {});
     }
     if (unsure.length) await add({ kind: "notice", text: `这些说不准有没有做完，我没有动，请你看一下：\n${unsure.join("\n")}` });
   }
@@ -129,6 +130,11 @@ async function undo(entry: Undo) {
     await add({ kind: "undo", task: entry.task, chat: entry.chat, count: failed.length, done: false, retry: true });
   }
   await refreshFiles();
+}
+
+// Adds up, because trying the rest again doesn't take back what worked before.
+function tellUndo(note: string) {
+  if (!undoNotes.endsWith(note)) undoNotes += note;
 }
 
 async function giveUp(entry: Undo) {
@@ -163,7 +169,7 @@ function newChat(folder = folders.value[0]) {
   chatFolder.value = { path: folder.path, name: folder.name };
   entries.value = [];
   history = [];
-  undoNote = "";
+  undoNotes = "";
   planFirst.value = planReady.value = false;
   if (window.innerWidth < 760) sidebarOpen.value = false;
   promptBox.value?.focus();
@@ -183,12 +189,12 @@ async function openChat(chat: ChatInfo) {
     if (r.type === "message") {
       const m = { role: r.role, content: r.content };
       messages.push(m);
-      if (typeof m.content === "string") undoNote = "";
+      if (typeof m.content === "string") undoNotes = "";
       show(restored, m, folders.value);
     } else if (r.type === "folders") {
       knownFolders = r.folders;
     } else if (r.type === "undo") {
-      undoNote = UNDO_NOTE;
+      tellUndo(r.note ?? (r.text === "没能还原。" ? undoNote({ restored: 0, failed: [], unsure: [] }) : UNDO_NOTE));
       restored.push({ kind: "assistant", text: r.text });
     }
   }
@@ -258,8 +264,8 @@ async function run(task: string, mode: Mode, note = "") {
     await save({ type: "meta", title: task.split("\n")[0].slice(0, 40), folder: chatFolder.value, folders: folders.value });
     chats.value = await listChats();
   }
-  let text = undoNote + note + task;
-  undoNote = "";
+  let text = undoNotes + note + task;
+  undoNotes = "";
   if (JSON.stringify(knownFolders) !== JSON.stringify(folders.value)) {
     knownFolders = folders.value;
     text = foldersNote(folders.value) + text;
@@ -530,7 +536,7 @@ summary { cursor: pointer; }
 .step summary.line:hover { color: var(--color-text); }
 .step pre { margin-left: 22px; }
 .icon { width: 14px; text-align: center; flex: none; }
-.failed .icon { color: var(--color-error); font-weight: 700; }
+.failed .icon, .changed .icon { color: var(--color-error); font-weight: 700; }
 
 .ask { background: var(--color-surface); border-radius: 18px; box-shadow: var(--shadow); padding: 18px; }
 .ask-title { margin: 0 0 8px; font-weight: 600; }

@@ -85,8 +85,7 @@ fn read_pdf(shared: State<Shared>, path: String) -> Result<tauri::ipc::Response,
 
 #[tauri::command(async)]
 fn write_file(shared: State<Shared>, log: State<Changes>, path: String, content: String, approved: Option<String>) -> ToolResult {
-    fs_tools::check_approved(&shared.get(), &path, approved.as_deref())?;
-    log.0.lock().unwrap().write(&shared.get(), &path, &content)?;
+    log.0.lock().unwrap().write(&shared.get(), &path, &content, approved.as_deref())?;
     Ok(format!("Wrote {} chars to {path}", content.chars().count()))
 }
 
@@ -121,8 +120,7 @@ fn undo_task(shared: State<Shared>, log: State<Changes>, task: u64) -> Undone {
 
 #[tauri::command(async)]
 fn delete_file(shared: State<Shared>, log: State<Changes>, path: String, approved: Option<String>) -> ToolResult {
-    fs_tools::check_approved(&shared.get(), &path, approved.as_deref())?;
-    log.0.lock().unwrap().delete(&shared.get(), &path)?;
+    log.0.lock().unwrap().delete(&shared.get(), &path, approved.as_deref())?;
     Ok(format!("Moved {path} to the Trash"))
 }
 

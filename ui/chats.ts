@@ -4,7 +4,7 @@ import type { Message } from "../src/core/types.js";
 import type { Folder } from "./notes.js";
 
 export type Meta = { type: "meta"; title: string; folder: { path: string; name: string }; folders?: Folder[] };
-export type ChatRecord = Meta | ({ type: "message" } & Message) | { type: "undo"; text: string } | { type: "folders"; folders: Folder[] };
+export type ChatRecord = Meta | ({ type: "message" } & Message) | { type: "undo"; text: string; note?: string } | { type: "folders"; folders: Folder[] };
 export type ChatInfo = { id: string; meta: Meta; updated: number };
 
 export const listChats = () => invoke<ChatInfo[]>("list_chats");

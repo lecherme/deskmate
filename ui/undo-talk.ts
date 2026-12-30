@@ -3,6 +3,12 @@ export type Failure = { path: string; origin: string; code: string };
 export type Undone = { restored: number; failed: Failure[]; unsure: string[] };
 export type Offer = { task: number; chat: string; count: number; unsure: string[]; failed: string[] };
 
+// The outcome in one line.
+export function outcome({ restored, failed, unsure }: Undone): string {
+  const rest = [failed.length && `${failed.length} 处没能还原`, unsure.length && `${unsure.length} 处说不准`].filter(Boolean).join("，");
+  return restored ? `已撤销 ${restored} 处改动${rest && `，还有 ${rest}`}。` : "没能还原，一处也没成功。";
+}
+
 const REASONS: Record<string, (origin: string) => string> = {
   CHANGED: () => "你后来改过或移走了它，我没有动。想要原来的版本，可以去废纸篓里找",
   NOT_SAME: (origin) => `这里现在的文件不是当初移过去的那个（也可能是别的软件重新保存过），我没有动。要还原，请自己把对的那个移回 ${origin}`,

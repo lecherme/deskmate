@@ -68,13 +68,17 @@ fn stamp(meta: &fs::Metadata) -> std::io::Result<String> {
 // where there was none (`approved` is None), refuse. Nothing there means nothing to lose.
 pub fn check_approved(access: &Access, path: &str, approved: Option<&str>) -> Result<(), ToolError> {
     match file_id(access, path)? {
-        Some(now) if Some(now.as_str()) != approved => Err(err(
-            "CHANGED",
-            format!("The file at {path} is not the one the user was asked about, or it was edited since; nothing was done"),
-            "Look at the folder again. If this step still makes sense, call the tool again and the user will be asked about the current file.",
-        )),
+        Some(now) if Some(now.as_str()) != approved => Err(changed(path)),
         _ => Ok(()),
     }
+}
+
+fn changed(path: &str) -> ToolError {
+    err(
+        "CHANGED",
+        format!("The file at {path} is not the one the user was asked about, or it was edited since; nothing was done"),
+        "Look at the folder again. If this step still makes sense, call the tool again and the user will be asked about the current file.",
+    )
 }
 
 pub fn list_dir(access: &Access, path: &str) -> ToolResult {
@@ -379,21 +383,25 @@ impl Old {
     }
 }
 
-// Keeps a copy as `old.backup`, then moves the file to the trash. The copy is for the undo
+// Keeps a copy as `old.backup`, then moves the file to the trash, unless it is no longer the
+// planned one. The copy is for the undo
 // button: macOS may not let an app read files back out of the trash.
 fn discard(file: &Path, old: &Old) -> Result<(), ToolError> {
     let backup = &old.backup;
     fs::create_dir_all(backup.parent().unwrap())?;
     // A hard link is instant even for huge files, but only works on the same disk.
-    if link(file, backup).is_err() {
-        copy_safely(file, backup)?;
-    }
+    let copied = link(file, backup).or_else(|_| copy_safely(file, backup));
     step("backed-up");
-    if !old.saved() {
+    // The last look before it goes, since backing up a huge file can take a while.
+    if mark(file).as_ref() != Some(&old.mark) {
+        let _ = fs::remove_file(backup);
+        return Err(changed(&file.to_string_lossy()));
+    }
+    if copied.is_err() || !old.saved() {
         let _ = fs::remove_file(backup);
         return Err(ToolError {
             code: "NO_BACKUP",
-            message: format!("Could not keep a backup of {}, so nothing was changed. It may have been edited just now", file.display()),
+            message: format!("Could not keep a backup of {}, so nothing was changed. The disk may be full", file.display()),
             hint: Some("Don't retry. Tell the user."),
         });
     }
@@ -573,8 +581,10 @@ fn write(file: &Path, content: &str, temp: &Path, old: Option<&Old>) -> Result<(
         discard(file, old)?;
     }
     if let Err(e) = place(temp, file) {
-        if let Some(old) = old {
-            restore(old, file)?;
+        match old {
+            Some(old) => restore(old, file)?,
+            None if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(changed(&file.to_string_lossy())),
+            None => {}
         }
         return Err(failed(e));
     }

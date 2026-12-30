@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::access::Access;
-use crate::fs_tools::{plan_delete, plan_move, plan_write, step, Change, Found, ToolError};
+use crate::fs_tools::{check_approved, plan_delete, plan_move, plan_write, step, Change, Found, ToolError};
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum State {
@@ -198,16 +198,24 @@ impl Log {
         self.task
     }
 
-    pub fn write(&mut self, access: &Access, path: &str, content: &str) -> Result<(), ToolError> {
-        self.run(plan_write(access, &self.dir.join("backups"), path, content)?)
+    // `approved`: the file the user was asked about, if there was one; see file_id.
+    pub fn write(&mut self, access: &Access, path: &str, content: &str, approved: Option<&str>) -> Result<(), ToolError> {
+        // Checked after planning: from then on, perform() makes sure that it is still the planned file.
+        let change = plan_write(access, &self.dir.join("backups"), path, content)?;
+        check_approved(access, path, approved)?;
+        step("approved");
+        self.run(change)
     }
 
     pub fn move_file(&mut self, access: &Access, from: &str, to: &str) -> Result<(), ToolError> {
         self.run(plan_move(access, from, to)?)
     }
 
-    pub fn delete(&mut self, access: &Access, path: &str) -> Result<(), ToolError> {
-        self.run(plan_delete(access, &self.dir.join("backups"), path)?)
+    pub fn delete(&mut self, access: &Access, path: &str, approved: Option<&str>) -> Result<(), ToolError> {
+        let change = plan_delete(access, &self.dir.join("backups"), path)?;
+        check_approved(access, path, approved)?;
+        step("approved");
+        self.run(change)
     }
 
     fn run(&mut self, change: Change) -> Result<(), ToolError> {
