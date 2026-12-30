@@ -12,6 +12,9 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 
+const pdf = vi.hoisted(() => ({ read: async (): Promise<string> => "" }));
+vi.mock("../ui/pdf.js", () => ({ readPdf: () => pdf.read() }));
+
 const called = (cmd: string) => rust.calls.filter((c) => c.cmd === cmd).map((c) => c.args);
 const reply = (...content: unknown[]) => ({ content, stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
 const say = (text: string) => ({ type: "text", text });
@@ -148,14 +151,14 @@ it("says what could not be undone, and lets the user try again or give up", asyn
   rust.commands.complete = () => reply(...(called("move_file").length ? [say("done")] : [use("move_file", { from: "a.txt", to: "m/a.txt" })]));
   await send(ui, "move it");
   const failure = { path: "m/a.txt", origin: "/w/a.txt", code: "NOT_SAME" };
-  rust.commands.undo_task = () => ({ restored: 0, failed: [failure], unsure: [] });
+  rust.commands.undo_task = () => ({ restored: 0, failed: [failure], unsure: [], back: [] });
   await ui.undo(undos(ui)[0]);
   const notice = ui.entries.findLast((e: any) => e.kind === "notice").text;
   expect(notice).toContain("m/a.txt");
   expect(notice).toContain("不是当初移过去的那个");
   expect(undos(ui)).toMatchObject([{ task: 1, count: 1, retry: true }]);
 
-  rust.commands.undo_task = () => ({ restored: 1, failed: [], unsure: [] });
+  rust.commands.undo_task = () => ({ restored: 1, failed: [], unsure: [], back: [] });
   await ui.undo(undos(ui)[0]);
   expect(called("undo_task").map((a) => a.task)).toEqual([1, 1]);
   expect(undos(ui)).toEqual([]);
@@ -174,10 +177,10 @@ async function moved() {
 }
 
 it.each([
-  { name: "all", result: { restored: 2, failed: [], unsure: [] }, shown: "已撤销 2 处改动。", told: ["undid 2"], not: ["could not", "no changes were undone"] },
-  { name: "some", result: { restored: 2, failed: [lost("b.txt")], unsure: [] }, shown: "已撤销 2 处改动，还有 1 处没能还原。", told: ["undid 2", "could not", "b.txt"], not: ["no changes were undone"] },
-  { name: "none", result: { restored: 0, failed: [lost("b.txt")], unsure: [] }, shown: "没能还原，一处也没成功。", told: ["no changes were undone", "b.txt"], not: ["undid"] },
-  { name: "uncertain", result: { restored: 1, failed: [], unsure: ["c.txt"] }, shown: "已撤销 1 处改动，还有 1 处说不准。", told: ["undid 1", "uncertain", "c.txt"], not: ["could not"] },
+  { name: "all", result: { restored: 2, failed: [], unsure: [], back: [] }, shown: "已撤销 2 处改动。", told: ["undid 2"], not: ["could not", "no changes were undone"] },
+  { name: "some", result: { restored: 2, failed: [lost("b.txt")], unsure: [], back: [] }, shown: "已撤销 2 处改动，还有 1 处没能还原。", told: ["undid 2", "could not", "b.txt"], not: ["no changes were undone"] },
+  { name: "none", result: { restored: 0, failed: [lost("b.txt")], unsure: [], back: [] }, shown: "没能还原，一处也没成功。", told: ["no changes were undone", "b.txt"], not: ["undid"] },
+  { name: "uncertain", result: { restored: 1, failed: [], unsure: ["c.txt"], back: [] }, shown: "已撤销 1 处改动，还有 1 处说不准。", told: ["undid 1", "uncertain", "c.txt"], not: ["could not"] },
 ])("tells the user and the model what an undo really did: $name", async ({ result, shown, told, not }) => {
   let ui = await moved();
   rust.commands.undo_task = () => result;
@@ -205,9 +208,9 @@ it.each([
 
 it("still tells the model what an undo did when trying the rest again fails", async () => {
   const ui = await moved();
-  rust.commands.undo_task = () => ({ restored: 2, failed: [lost("b.txt")], unsure: [] });
+  rust.commands.undo_task = () => ({ restored: 2, failed: [lost("b.txt")], unsure: [], back: [] });
   await ui.undo(undos(ui)[0]);
-  rust.commands.undo_task = () => ({ restored: 0, failed: [lost("b.txt")], unsure: [] });
+  rust.commands.undo_task = () => ({ restored: 0, failed: [lost("b.txt")], unsure: [], back: [] });
   await ui.undo(undos(ui)[0]);
   await ui.undo(undos(ui)[0]);
   await send(ui, "go on");
@@ -301,4 +304,39 @@ it.each([
   rust.commands.read_file = () => `text\n${last}`;
   await send(ui, "read it");
   expect(ui.entries.find((e: any) => e.kind === "step").label).toBe(`读 a${shown}`);
+});
+
+it.each(["pdf", "rust"])("doesn't blame the file when the program fails to read it: %s", async (where) => {
+  const ui = await open();
+  const answers = [reply(use("read_file", { path: "a.pdf" })), reply(say("ok"))];
+  rust.commands.complete = () => answers.shift();
+  rust.commands.read_file = () => Promise.reject(where === "pdf" ? { code: "PDF", message: "" } : { code: "TOOL_FAILED", message: "gone wrong", hint: null });
+  pdf.read = async () => { throw new TypeError("gone wrong"); };
+  await send(ui, "read a.pdf");
+  const { detail } = ui.entries.find((e: any) => e.kind === "step");
+  expect(detail).toContain("程序没读成，文件可能是好的");
+  expect(detail).toContain("gone wrong");
+  const { error } = JSON.parse((lastSent() as any)[0].content);
+  expect(error.code).toBe("TOOL_FAILED");
+  expect(error.message).toContain(where === "pdf" ? "TypeError: gone wrong" : "gone wrong");
+  expect(error.hint).toContain("may be fine");
+});
+
+// What a user saw: b.txt was back, a.txt was not, and the model told it the other way round.
+it("tells the model about each file of an undo: where it is now, and why", async () => {
+  const ui = await moved();
+  rust.commands.undo_task = () => ({
+    restored: 1,
+    back: [{ path: "试试/归档/二.txt", now: "/w/试试/二.txt" }],
+    failed: [{ path: "试试/归档/一.txt", origin: "/w/试试/一.txt", code: "ALREADY_EXISTS", now: "/w/试试/归档/一.txt" }],
+    unsure: [],
+  });
+  await ui.undo(undos(ui)[0]);
+  await send(ui, "刚才的撤销都成功了吗？");
+  const lines = lastSent().split("\n");
+  expect(lines.find((l) => l.includes("归档/二.txt"))).toBe('- "试试/归档/二.txt": undone. It is now at "试试/二.txt".');
+  expect(lines.find((l) => l.includes("归档/一.txt"))).toBe(
+    '- "试试/归档/一.txt": could not be undone. It is still at "试试/归档/一.txt". Reason: there is another file at "试试/一.txt". That one was not restored by the undo; it is not the file you changed, and it was left alone.',
+  );
+  expect(ui.entries.findLast((e: any) => e.kind === "user").text).toBe("刚才的撤销都成功了吗？");
 });

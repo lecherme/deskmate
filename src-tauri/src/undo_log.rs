@@ -77,13 +77,42 @@ pub struct Failure {
     // Where it was before the task.
     pub origin: PathBuf,
     pub code: &'static str,
+    // Where it is, as far as that is certain: a file that could not be moved back.
+    pub now: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Back {
+    pub path: String,
+    // Where the file is after the undo. None if the task had created it: it went to the trash.
+    pub now: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct Undone {
+    // Steps undone; `back` has the files, and several steps may concern one.
     pub restored: usize,
+    pub back: Vec<Back>,
     pub failed: Vec<Failure>,
     pub unsure: Vec<String>,
+}
+
+impl Undone {
+    // Goes on with a file from where undoing a later step has put it.
+    fn note(&mut self, undone: &Change) {
+        let (after, before) = undone.places_undone();
+        let mut known = false;
+        for back in &mut self.back {
+            let Some(rest) = back.now.as_deref().zip(after).and_then(|(now, after)| now.strip_prefix(after).ok()) else { continue };
+            // Joining nothing would add a slash.
+            let same = rest.as_os_str().is_empty();
+            back.now = before.map(|b| if same { b.into() } else { b.join(rest) });
+            known |= same;
+        }
+        if !known {
+            self.back.push(Back { path: undone.name().into(), now: before.map(Path::to_path_buf) });
+        }
+    }
 }
 
 fn private() -> OpenOptions {
@@ -286,7 +315,7 @@ impl Log {
                 }
             } else if stuck.iter().any(|s| s.overlaps(&change)) {
                 // A later step on the same file has to be undone first.
-                result.failed.push(Failure { path: name, origin: change.origin().into(), code: "WAITS" });
+                result.failed.push(Failure { path: name, origin: change.origin().into(), code: "WAITS", now: change.still_moved() });
                 stuck.push(change);
                 self.note(i, State::Failed(found));
                 continue;
@@ -298,10 +327,11 @@ impl Log {
                 match undone {
                     Ok(()) => {
                         result.restored += 1;
+                        result.note(&change);
                         self.follow(i, &change);
                     }
                     Err(e) => {
-                        result.failed.push(Failure { path: name, origin: change.origin().into(), code: e.code });
+                        result.failed.push(Failure { path: name, origin: change.origin().into(), code: e.code, now: change.still_moved() });
                         let found = if change.half_undone() { Found::Half } else { found };
                         stuck.push(change);
                         self.note(i, State::Failed(found));

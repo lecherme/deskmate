@@ -113,7 +113,7 @@ async function undo(entry: Undo) {
   });
   if (!undone) return;
   const { failed, unsure } = undone;
-  const text = outcome(undone), note = undoNote(undone);
+  const text = outcome(undone), note = undoNote(undone, folders.value[0].path);
   if (entry.count) {
     await add({ kind: "assistant", text });
     if (entry.chat === chatId.value) {
@@ -194,7 +194,7 @@ async function openChat(chat: ChatInfo) {
     } else if (r.type === "folders") {
       knownFolders = r.folders;
     } else if (r.type === "undo") {
-      tellUndo(r.note ?? (r.text === "没能还原。" ? undoNote({ restored: 0, failed: [], unsure: [] }) : UNDO_NOTE));
+      tellUndo(r.note ?? (r.text === "没能还原。" ? undoNote({ restored: 0, back: [], failed: [], unsure: [] }, "") : UNDO_NOTE));
       restored.push({ kind: "assistant", text: r.text });
     }
   }

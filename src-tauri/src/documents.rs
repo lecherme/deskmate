@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek};
 
-use calamine::{DataRef, Dimensions, Reader as _, SheetVisible, Xlsx};
+use calamine::{DataRef, Dimensions, Reader as _, SheetVisible, Xlsx, XlsxError};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
+use zip::result::ZipError;
 use zip::ZipArchive;
 
 use crate::file_kind::{EXCEL, WORD};
@@ -25,11 +26,39 @@ pub fn lines_of(kind: &str, bytes: &[u8]) -> Option<Lines> {
         _ => return None,
     };
     // A bug in a library must not take the app down.
-    Some(std::panic::catch_unwind(|| read(bytes)).unwrap_or_else(|_| Err(damaged("the reader failed"))))
+    Some(guarded(|| read(bytes)))
+}
+
+fn guarded(read: impl FnOnce() -> Lines + std::panic::UnwindSafe) -> Lines {
+    std::panic::catch_unwind(read).unwrap_or_else(|e| {
+        let why = e.downcast_ref::<String>().map(String::as_str).or(e.downcast_ref::<&str>().copied());
+        Err(not_read(why.unwrap_or("the reader crashed")))
+    })
 }
 
 fn damaged(why: impl std::fmt::Display) -> ToolError {
     err("DAMAGED", format!("The file is damaged or incomplete, so nothing was read: {why}"), "Tell the user, and don't guess what is in it. They can check whether it opens in Word or Excel.")
+}
+
+// For errors that don't prove anything about the file.
+fn not_read(why: impl std::fmt::Display) -> ToolError {
+    err("TOOL_FAILED", format!("The app failed to read the file: {why}"), "Tell the user the app failed to read it. The file itself may be fine, so don't call it damaged, and don't guess what is in it.")
+}
+
+fn zip_error(e: ZipError) -> ToolError {
+    match e {
+        ZipError::UnsupportedArchive(_) | ZipError::CompressionMethodNotSupported(_) => not_read(e),
+        _ => damaged(e),
+    }
+}
+
+// open() has found the file whole by then, so only broken XML or a missing part is its fault.
+fn excel_error(e: XlsxError) -> ToolError {
+    match e {
+        XlsxError::Xml(_) | XlsxError::XmlAttr(_) | XlsxError::XmlEof(_) | XlsxError::FileNotFound(_) | XlsxError::RelationshipNotFound => damaged(e),
+        XlsxError::Zip(e) => zip_error(e),
+        _ => not_read(e),
+    }
 }
 
 fn too_large() -> ToolError {
@@ -38,10 +67,12 @@ fn too_large() -> ToolError {
 
 // Unpacks everything once, without keeping it, to learn whether it is whole and not too large.
 fn open(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>, ToolError> {
-    let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(damaged)?;
+    let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
     let mut left = MAX_UNPACKED;
     for i in 0..zip.len() {
-        left -= std::io::copy(&mut zip.by_index(i).map_err(damaged)?.take(left), &mut std::io::sink()).map_err(damaged)?;
+        left -= std::io::copy(&mut zip.by_index(i).map_err(zip_error)?.take(left), &mut std::io::sink()).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::Unsupported { not_read(e) } else { damaged(e) }
+        })?;
         if left == 0 {
             return Err(too_large());
         }
@@ -51,7 +82,7 @@ fn open(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>, ToolError> {
 
 fn part<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<String, ToolError> {
     let mut text = String::new();
-    zip.by_name(name).map_err(damaged)?.take(MAX_UNPACKED).read_to_string(&mut text).map_err(damaged)?;
+    zip.by_name(name).map_err(zip_error)?.take(MAX_UNPACKED).read_to_string(&mut text).map_err(damaged)?;
     Ok(text)
 }
 
@@ -252,7 +283,7 @@ const SHEET: &str = "[sheet ";
 
 fn excel(bytes: &[u8]) -> Lines {
     open(bytes)?;
-    let mut book = Xlsx::new(Cursor::new(bytes)).map_err(damaged)?;
+    let mut book = Xlsx::new(Cursor::new(bytes)).map_err(excel_error)?;
     let sheets = book.sheets_metadata().to_vec();
     let (mut out, mut size) = (Vec::new(), 0);
     for (i, sheet) in sheets.iter().enumerate() {
@@ -262,10 +293,10 @@ fn excel(bytes: &[u8]) -> Lines {
             out.push("(not a table; it may be a chart)".into());
             continue;
         }
-        let merged: HashMap<_, _> = book.merge_cells_by_sheet_name(&sheet.name).map_err(damaged)?.into_iter().map(|d| (d.start, d)).collect();
-        let mut cells = book.worksheet_cells_reader(&sheet.name).map_err(damaged)?;
+        let merged: HashMap<_, _> = book.merge_cells_by_sheet_name(&sheet.name).map_err(excel_error)?.into_iter().map(|d| (d.start, d)).collect();
+        let mut cells = book.worksheet_cells_reader(&sheet.name).map_err(excel_error)?;
         let mut last = None;
-        while let Some(c) = cells.next_cell_with_formula().map_err(damaged)? {
+        while let Some(c) = cells.next_cell_with_formula().map_err(excel_error)? {
             // Every formula is shown with its cell. Without that, models took a missing result, or
             // the formula next to it, for that of the cell before.
             let value = match (value(&c.value), c.formula.map(|f| short(&f))) {
@@ -425,6 +456,20 @@ mod tests {
                 assert_eq!(lines, right, "byte {at}");
             }
         }
+    }
+
+    #[test]
+    fn does_not_blame_the_file_when_the_program_fails() {
+        let e = guarded(|| panic!("a bug")).unwrap_err();
+        assert_eq!((e.code, e.message.contains("a bug")), ("TOOL_FAILED", true), "{}", e.message);
+        // A whole file, packed in a way this program doesn't know.
+        let mut odd = zipped(&[("word/document.xml", "<w:document/>")]);
+        let central = odd.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        for at in [8, central + 10] {
+            odd[at] = 97;
+        }
+        let e = lines_of(WORD, &odd).unwrap().unwrap_err();
+        assert_eq!(e.code, "TOOL_FAILED", "{}", e.message);
     }
 
     #[test]

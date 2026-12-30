@@ -639,6 +639,23 @@ impl Change {
         }
     }
 
+    // Where the file was before the undo and where it is after it; None is the trash.
+    pub fn places_undone(&self) -> (Option<&Path>, Option<&Path>) {
+        match self {
+            Change::Moved { src, dst, .. } => (Some(dst), Some(src)),
+            Change::Written { file, old, .. } => (Some(file), old.as_ref().map(|_| file.as_path())),
+            Change::Deleted { file, .. } => (None, Some(file)),
+        }
+    }
+
+    // Where the file is, if it was moved and is still there.
+    pub fn still_moved(&self) -> Option<PathBuf> {
+        match self {
+            Change::Moved { dst, mark: known, .. } if mark(dst).is_some_and(|now| same_file(&now, known)) => Some(dst.clone()),
+            _ => None,
+        }
+    }
+
     // Do both concern the same file, or a folder and something in it?
     pub fn overlaps(&self, other: &Change) -> bool {
         self.places().iter().any(|a| other.places().iter().any(|b| a.starts_with(b) || b.starts_with(a)))

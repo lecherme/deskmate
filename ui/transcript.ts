@@ -41,7 +41,10 @@ function describe(name: string, input: any, folders: Folder[]): string {
 }
 
 function detailOf(name: string, result: { content: string; is_error?: boolean }): string {
-  if (result.is_error) return JSON.parse(result.content).error.message;
+  if (result.is_error) {
+    const { code, message } = JSON.parse(result.content).error;
+    return name === "read_file" && code === "TOOL_FAILED" ? `程序没读成，文件可能是好的。\n错误信息：${message}` : message;
+  }
   return name === "list_dir" || name === "read_file" ? result.content : "";
 }
 

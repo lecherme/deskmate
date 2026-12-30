@@ -20,14 +20,18 @@ const tool = (kind: ToolKind, spec: ToolSpec): Tool => ({ kind, spec, run: (inpu
 
 async function readFile(input: any): Promise<string> {
   try {
-    return await call<string>("read_file", input);
+    return await call<string>("read_file", input).catch(async (e) => {
+      if (e.code !== "PDF") throw e;
+      const bytes = await call<ArrayBuffer>("read_pdf", { path: input.path });
+      // Loaded when first needed; most chats never open a PDF.
+      const { readPdf } = await import("./pdf.js");
+      return readPdf(new Uint8Array(bytes), input.path, input.offset);
+    });
   } catch (e) {
-    if (!(e instanceof ToolError && e.code === "PDF")) throw e;
+    if (e instanceof ToolError && (e.code !== "TOOL_FAILED" || e.hint)) throw e;
+    const why = e instanceof ToolError ? e.message : String(e);
+    throw new ToolError("TOOL_FAILED", `The app failed to read ${input.path}: ${why}`, "Tell the user the app failed to read it. The file itself may be fine, so don't call it damaged, and don't guess what is in it.");
   }
-  const bytes = await call<ArrayBuffer>("read_pdf", { path: input.path });
-  // Loaded when first needed; most chats never open a PDF.
-  const { readPdf } = await import("./pdf.js");
-  return readPdf(new Uint8Array(bytes), input.path, input.offset);
 }
 
 const fileId = (input: any) => call<string | null>("file_id", { path: input.path });

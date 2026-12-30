@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MAX_SECONDS, readPdf } from "../ui/pdf.js";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -10,6 +10,8 @@ vi.mock("pdfjs-dist/legacy/build/pdf.worker.min.mjs?url", () => ({ default: "pdf
 beforeEach(() => {
   vi.stubGlobal("fetch", async (url: string) => new Response(await readFile(path.join(root, url.replace(/^\/@fs/, "").replace(root, "").split("?")[0]))));
 });
+
+afterEach(() => vi.unstubAllGlobals());
 
 const doc = async (name: string) => new Uint8Array(await readFile(path.join(root, "test/docs", name)));
 const read = async (name: string, from?: number) => readPdf(await doc(name), name, from);
@@ -80,5 +82,68 @@ it("gives up on a PDF that takes forever", async () => {
     expect(await result).toBe("TIMEOUT");
   } finally {
     vi.useRealTimers();
+  }
+});
+
+// WebKit on a Mac may not know `for await` over a stream, which Node and Linux do. pdf.js runs
+// here without a real worker, so this takes it away from both halves.
+it("reads PDFs where streams can't be looped over", async () => {
+  const stream = ReadableStream.prototype as any;
+  const { values, [Symbol.asyncIterator]: loop } = stream;
+  delete stream.values;
+  delete stream[Symbol.asyncIterator];
+  try {
+    expect(await read("pages.pdf")).toContain("第三页的最后一句话：下季度目标 150,000 元。");
+    expect(await read("no-font.pdf")).toContain("合同编号：HT-2026-018\n甲方：测试公司");
+    expect(await read("long.pdf")).toContain("第 1 页开头");
+    expect(await code(read("scan.pdf"))).toBe("NO_TEXT");
+    expect(await code(read("locked.pdf"))).toBe("LOCKED");
+    expect(await code(read("cut.pdf"))).toBe("DAMAGED");
+  } finally {
+    const hidden = { configurable: true, writable: true, enumerable: false };
+    Object.defineProperty(stream, "values", { ...hidden, enumerable: true, value: values });
+    Object.defineProperty(stream, Symbol.asyncIterator, { ...hidden, value: loop });
+  }
+});
+
+// mixed.pdf with one of its page numbers or its page list spoiled.
+const spoiled = async (from: RegExp, to: string) => {
+  const text = Buffer.from(await doc("mixed.pdf")).toString("latin1");
+  expect(text).toMatch(from);
+  return new Uint8Array(Buffer.from(text.replace(from, to), "latin1"));
+};
+
+it("says a page is damaged only when the file is at fault", async () => {
+  const page = await readPdf(await spoiled(/(\/Kids \[ \d+ 0 R) \d+ 0 R/, "$1 99 0 R"), "a.pdf");
+  expect(page).toMatch(/第一页是文字\n\[page 2 of \d\]\n\(this page is damaged and could not be read\)/);
+  expect(await code(readPdf(await spoiled(/\/Kids/, "/Kixs"), "a.pdf"))).toBe("DAMAGED");
+
+  // An error of the program: passed on as it is.
+  const reader = vi.spyOn(ReadableStream.prototype, "getReader").mockImplementation(() => { throw new TypeError("not supported here"); });
+  const loop = vi.spyOn(ReadableStream.prototype as any, Symbol.asyncIterator as any).mockImplementation(() => { throw new TypeError("not supported here"); });
+  try {
+    await expect(read("pages.pdf")).rejects.toThrow("not supported here");
+    await expect(read("pages.pdf", 3)).rejects.toThrow("not supported here");
+  } finally {
+    reader.mockRestore();
+    loop.mockRestore();
+  }
+});
+
+it("keeps the pages it could read when the program fails on another one", async () => {
+  const real = ReadableStream.prototype.getReader;
+  let count = 0;
+  const reader = vi.spyOn(ReadableStream.prototype, "getReader").mockImplementation(function (this: ReadableStream) {
+    if (++count === 2) throw new TypeError("not supported here");
+    return real.call(this) as any;
+  });
+  try {
+    const text = await read("pages.pdf");
+    expect(text).toContain("第一季度销售报告");
+    expect(text).toMatch(/\[page 2 of 3\]\n\(the app failed to read this page.*TypeError: not supported here/);
+    expect(text).toContain("150,000 元");
+    expect(text).not.toContain("damaged and");
+  } finally {
+    reader.mockRestore();
   }
 });

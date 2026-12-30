@@ -706,3 +706,47 @@ fn a_file_that_appears_where_none_was_is_not_replaced_without_asking() {
         assert_eq!((f.read("new.txt").as_str(), r.map_err(|e| e.code)), ("mine", Err("CHANGED")), "{point}");
     }
 }
+
+// What the user and the model are told about each file has to match the disk.
+#[test]
+fn an_undo_says_where_each_file_is_now() {
+    let f = Fixture::new("where");
+    let list = |p: &str| crate::fs_tools::list_dir(&f.a, p).unwrap();
+    let told = |r: &Undone| {
+        let v = serde_json::to_value(r).unwrap();
+        let place = |p: &serde_json::Value| p.as_str().map(|p| p.strip_prefix(f.ws.to_str().unwrap()).unwrap()[1..].to_string());
+        let files = |key: &str| -> Vec<_> {
+            v[key].as_array().into_iter().flatten().map(|b| (b["path"].as_str().unwrap().to_string(), place(&b["now"]))).collect()
+        };
+        (files("back"), files("failed"))
+    };
+    let at = |path: &str, now: Option<&str>| (path.to_string(), now.map(String::from));
+    fs::create_dir(f.ws.join("试试")).unwrap();
+    for name in ["一", "二", "三"] {
+        fs::write(f.ws.join(format!("试试/{name}.txt")), name).unwrap();
+    }
+    let mut log = f.open();
+    let task = log.begin("chat-1");
+    log.move_file(&f.a, "试试/一.txt", "试试/归档/一.txt").unwrap();
+    log.move_file(&f.a, "试试/二.txt", "试试/归档/二.txt").unwrap();
+    fs::write(f.ws.join("试试/一.txt"), "占位").unwrap();
+    let r = log.undo(&f.a, task);
+    assert_eq!((r.restored, r.failed[0].code), (1, "ALREADY_EXISTS"));
+    assert_eq!((list("试试"), list("试试/归档")), ("一.txt\n三.txt\n二.txt\n归档/".into(), "一.txt".into()));
+    assert_eq!(told(&r), (vec![at("试试/归档/二.txt", Some("试试/二.txt"))], vec![at("试试/归档/一.txt", Some("试试/归档/一.txt"))]));
+
+    // Several steps on one file count as one, and it is where the last of them put it.
+    let task = log.begin("chat-1");
+    log.move_file(&f.a, "a.txt", "docs/a.txt").unwrap();
+    log.put(&f.a, "docs/a.txt", "second").unwrap();
+    log.move_file(&f.a, "docs", "papers").unwrap();
+    log.put(&f.a, "new.txt", "N").unwrap();
+    log.move_file(&f.a, "new.txt", "papers/new.txt").unwrap();
+    log.remove(&f.a, "b.txt").unwrap();
+    let r = log.undo(&f.a, task);
+    assert_eq!(r.restored, 6);
+    assert_eq!(
+        told(&r),
+        (vec![at("b.txt", Some("b.txt")), at("papers/new.txt", None), at("papers", Some("docs")), at("docs/a.txt", Some("a.txt"))], vec![])
+    );
+}

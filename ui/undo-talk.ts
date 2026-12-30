@@ -1,6 +1,7 @@
 // Tells the user which files an undo could not restore, why, and what to do about it.
-export type Failure = { path: string; origin: string; code: string };
-export type Undone = { restored: number; failed: Failure[]; unsure: string[] };
+// `now`: where the file is after the undo. See Undone in src-tauri/src/undo_log.rs.
+export type Failure = { path: string; origin: string; code: string; now: string | null };
+export type Undone = { restored: number; back: { path: string; now: string | null }[]; failed: Failure[]; unsure: string[] };
 export type Offer = { task: number; chat: string; count: number; unsure: string[]; failed: string[] };
 
 // The outcome in one line.
