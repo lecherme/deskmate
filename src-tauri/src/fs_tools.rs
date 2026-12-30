@@ -218,6 +218,9 @@ pub struct Old {
     mark: String,
     len: u64,
     pub backup: PathBuf,
+    // Has the backup the same modification time as the file? Older versions didn't see to that.
+    #[serde(default)]
+    dated: bool,
 }
 
 // How far a change got, judged by what is on the disk.
@@ -257,6 +260,8 @@ fn same_file(a: &str, b: &str) -> bool {
 // error; never fall back to a plain rename, which would overwrite.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    disk::check(2)?;
     use std::ffi::{c_char, c_int, c_uint, CString};
     use std::os::unix::ffi::OsStrExt;
     let (from, to) = (CString::new(from.as_os_str().as_bytes())?, CString::new(to.as_os_str().as_bytes())?);
@@ -286,25 +291,27 @@ fn rename_new(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+// Does this error of rename_new mean that the disk can't do it? ENOTSUP on macOS, EINVAL on Linux.
+fn unsupported(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(if cfg!(target_os = "macos") { 45 } else { 22 }) || e.kind() == std::io::ErrorKind::Unsupported
+}
+
 fn move_error(e: std::io::Error, src: &Path, dst: &Path) -> ToolError {
-    // How the system says the disk can't do it: ENOTSUP on macOS, EINVAL on Linux.
-    #[cfg(target_os = "macos")]
-    let unsupported = e.raw_os_error() == Some(45);
-    #[cfg(not(target_os = "macos"))]
-    let unsupported = e.raw_os_error() == Some(22) && !dst.starts_with(src);
     if e.kind() == std::io::ErrorKind::AlreadyExists {
         return err("ALREADY_EXISTS", format!("{} already exists", dst.display()), "Pick another name, or include the file name if 'to' is a folder.");
     }
-    if unsupported || e.kind() == std::io::ErrorKind::Unsupported {
+    // Linux also says EINVAL when a folder is moved into itself.
+    if unsupported(&e) && !dst.starts_with(src) {
         let message = format!("The disk with {} can't move files without the risk of overwriting one, so nothing was moved", src.display());
         return err("MOVE_UNSUPPORTED", message, "Don't retry or work around it. Tell the user to move it by hand.");
     }
     e.into()
 }
 
-// Lets tests kill the process at a chosen step.
+// Lets tests kill the process at a chosen step, or do something there.
 #[cfg(test)]
 pub fn step(name: &str) {
+    disk::at(name);
     if std::env::var("CRASH_AT").is_ok_and(|at| at == name) && std::env::var("CRASH_OFF").is_err() {
         std::process::abort();
     }
@@ -312,15 +319,63 @@ pub fn step(name: &str) {
 #[cfg(not(test))]
 pub fn step(_: &str) {}
 
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    disk::check(1)?;
+    fs::hard_link(from, to)
+}
+
+// Lets tests act as if the disk were a simpler one. 1: no hard links; 2: no safe rename either.
+// Set per thread, or with DISK_LACKS for a child process.
+#[cfg(test)]
+pub mod disk {
+    use std::cell::{Cell, RefCell};
+    type Event = (&'static str, Box<dyn FnOnce()>);
+    thread_local! {
+        static LACKS: Cell<u8> = const { Cell::new(0) };
+        static EVENT: RefCell<Option<Event>> = const { RefCell::new(None) };
+    }
+    pub fn lacks(level: u8) {
+        LACKS.set(level);
+    }
+    // Fails the way the system does.
+    pub fn check(level: u8) -> std::io::Result<()> {
+        let env = std::env::var("DISK_LACKS").map_or(0, |v| v.parse().unwrap());
+        let code = if cfg!(target_os = "macos") { 45 } else { 22 };
+        if LACKS.get().max(env) >= level { Err(std::io::Error::from_raw_os_error(code)) } else { Ok(()) }
+    }
+    // Runs `event` once, when the code gets to `step`.
+    pub fn when(step: &'static str, event: impl FnOnce() + 'static) {
+        EVENT.set(Some((step, Box::new(event))));
+    }
+    pub fn at(step: &str) {
+        if EVENT.with_borrow(|e| e.as_ref().is_some_and(|e| e.0 == step)) {
+            (EVENT.take().unwrap().1)();
+        }
+    }
+}
+
 fn old_version(file: &Path, backups: &Path) -> Result<Old, ToolError> {
     let gone = || ToolError { code: "NOT_FOUND", message: format!("{} is gone", file.display()), hint: None };
-    let backup = (0..).map(|n| backups.join(n.to_string())).find(|p| !present(p)).unwrap();
-    Ok(Old { mark: mark(file).ok_or_else(gone)?, len: fs::symlink_metadata(file)?.len(), backup })
+    let backup = backups.join(new_name());
+    Ok(Old { mark: mark(file).ok_or_else(gone)?, len: fs::symlink_metadata(file)?.len(), backup, dated: true })
+}
+
+// Never the same twice, also after a restart: an undo may still look for a backup that got lost.
+fn new_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{now}-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed))
 }
 
 impl Old {
+    // Is the backup there, complete, and still that version? Size and modification time tell,
+    // without reading files that may be huge.
     fn saved(&self) -> bool {
+        let modified = |mark: &str| mark.split(' ').nth(2).map(String::from);
         fs::symlink_metadata(&self.backup).is_ok_and(|m| m.len() == self.len)
+            && (!self.dated || mark(&self.backup).is_some_and(|m| modified(&m) == modified(&self.mark)))
     }
 }
 
@@ -330,10 +385,18 @@ fn discard(file: &Path, old: &Old) -> Result<(), ToolError> {
     let backup = &old.backup;
     fs::create_dir_all(backup.parent().unwrap())?;
     // A hard link is instant even for huge files, but only works on the same disk.
-    if fs::hard_link(file, backup).is_err() {
+    if link(file, backup).is_err() {
         copy_safely(file, backup)?;
     }
     step("backed-up");
+    if !old.saved() {
+        let _ = fs::remove_file(backup);
+        return Err(ToolError {
+            code: "NO_BACKUP",
+            message: format!("Could not keep a backup of {}, so nothing was changed. It may have been edited just now", file.display()),
+            hint: Some("Don't retry. Tell the user."),
+        });
+    }
     if let Err(e) = to_trash(file) {
         let _ = fs::remove_file(backup);
         return Err(ToolError {
@@ -346,23 +409,59 @@ fn discard(file: &Path, old: &Old) -> Result<(), ToolError> {
     Ok(())
 }
 
-// Returns once the copy is really on the disk.
 fn copy_safely(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::copy(from, to)?;
-    fs::File::open(to)?.sync_all()
+    finish_copy(from, &fs::File::open(to)?)
 }
 
-// Moves a file into an empty place on the same disk. Linking fails if something is there by now;
-// a plain rename would overwrite it, so that is only for disks without links.
+// Keeps the modification time and returns once the copy is really on the disk.
+fn finish_copy(from: &Path, copy: &fs::File) -> std::io::Result<()> {
+    copy.set_modified(fs::metadata(from)?.modified()?)?;
+    copy.sync_all()
+}
+
+// Moves a file into an empty place on the same disk. Fails if something is there by now, or if
+// the disk can't make sure of that; see rename_new.
 fn place(from: &Path, to: &Path) -> std::io::Result<()> {
-    if let Err(e) = fs::hard_link(from, to) {
-        if present(to) {
-            return Err(std::io::ErrorKind::AlreadyExists.into());
-        }
-        return fs::rename(from, to).map_err(|_| e);
+    step("placing");
+    if link(from, to).is_err() {
+        step("no-link");
+        return rename_new(from, to);
     }
     step("linked");
     fs::remove_file(from)
+}
+
+// Finds out if place() works on this disk, with our own unfinished file, while everything else
+// is still untouched.
+fn try_place(temp: &Path) -> std::io::Result<()> {
+    let probe = probe(temp);
+    if link(temp, &probe).is_ok() {
+        return fs::remove_file(probe);
+    }
+    rename_new(temp, &probe)?;
+    fs::rename(probe, temp)
+}
+
+fn probe(temp: &Path) -> PathBuf {
+    temp.with_extension("probe")
+}
+
+// For bringing back an old version on a disk where place() doesn't work. Never overwrites
+// either, but a crash can leave an incomplete file; look_after_undo recognises that.
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut copy = fs::File::create_new(to)?;
+    let ours = mark(to);
+    step("copying");
+    let copied = std::io::copy(&mut fs::File::open(from)?, &mut copy)
+        .and_then(|_| copy.set_permissions(fs::metadata(from)?.permissions()))
+        .and_then(|_| finish_copy(from, &copy));
+    copied.inspect_err(|_| {
+        // Unless someone else has replaced it by now.
+        if ours.is_some_and(|ours| mark(to).is_some_and(|now| same_file(&ours, &now))) {
+            let _ = fs::remove_file(to);
+        }
+    })
 }
 
 fn restore_temp(backup: &Path, to: &Path) -> PathBuf {
@@ -378,7 +477,7 @@ fn prepare(old: &Old, to: &Path) -> Result<PathBuf, ToolError> {
     let temp = restore_temp(&old.backup, to);
     let _ = fs::remove_file(&temp);
     // Linking doesn't work if the backup is on another disk.
-    fs::hard_link(&old.backup, &temp).or_else(|_| copy_safely(&old.backup, &temp)).inspect_err(|_| {
+    link(&old.backup, &temp).or_else(|_| copy_safely(&old.backup, &temp)).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })?;
     Ok(temp)
@@ -386,8 +485,13 @@ fn prepare(old: &Old, to: &Path) -> Result<PathBuf, ToolError> {
 
 // Then moves it into place. The backup goes only after that worked.
 fn put_back(temp: &Path, old: &Old, to: &Path) -> Result<(), ToolError> {
-    place(temp, to).map_err(|e| {
-        let _ = fs::remove_file(temp);
+    let placed = match place(temp, to) {
+        Err(e) if unsupported(&e) => copy_new(temp, to),
+        other => other,
+    };
+    // Still there if it was copied, or not placed at all.
+    let _ = fs::remove_file(temp);
+    placed.map_err(|e| {
         match e.kind() {
             std::io::ErrorKind::AlreadyExists => ToolError { code: "ALREADY_EXISTS", message: format!("{} already exists", to.display()), hint: None },
             _ => e.into(),
@@ -456,14 +560,23 @@ fn write(file: &Path, content: &str, temp: &Path, old: Option<&Old>) -> Result<(
     }
     f.sync_all()?;
     step("temp");
+    let failed = |e: std::io::Error| match unsupported(&e) {
+        true => err(
+            "WRITE_UNSUPPORTED",
+            format!("The disk with {} can't save files without the risk of overwriting another one, so nothing was changed", file.display()),
+            "Don't retry or work around it. Tell the user to pick a folder on another disk.",
+        ),
+        false => e.into(),
+    };
     if let Some(old) = old {
+        try_place(temp).map_err(failed)?;
         discard(file, old)?;
     }
     if let Err(e) = place(temp, file) {
         if let Some(old) = old {
             restore(old, file)?;
         }
-        return Err(e.into());
+        return Err(failed(e));
     }
     Ok(())
 }
@@ -481,7 +594,10 @@ impl Change {
             }
             Change::Written { file, content, temp, old, .. } => {
                 fs::create_dir_all(file.parent().unwrap())?;
-                write(file, content, temp, old.as_ref()).inspect_err(|_| self.clean_up())
+                write(file, content, temp, old.as_ref()).inspect_err(|_| {
+                    self.clean_up();
+                    self.remove_folders();
+                })
             }
             Change::Deleted { file, old, .. } => discard(file, old),
         }
@@ -522,6 +638,7 @@ impl Change {
     pub fn clean_up(&self) {
         if let Change::Written { temp, .. } = self {
             let _ = fs::remove_file(temp);
+            let _ = fs::remove_file(probe(temp));
         }
         if let (Some(old), Some(file)) = (self.old(), self.places().first()) {
             let _ = fs::remove_file(restore_temp(&old.backup, file));
@@ -584,6 +701,8 @@ impl Change {
             // The backup goes away once the file is back.
             (Some(now), Some(old)) if now == old.mark || !present(&old.backup) => Found::NotDone,
             (Some(_), Some(old)) if fs::read(&old.backup).is_ok_and(|b| holds(file, &b)) => Found::NotDone,
+            // Perhaps copy_new broke off. Keeps the backup, so it can be tried again.
+            (Some(_), Some(old)) if old.saved() && starts(file, &old.backup) => Found::Half,
             _ => Found::Unsure,
         }
     }
@@ -650,6 +769,12 @@ impl Change {
         self.remove_folders();
         result
     }
+}
+
+// Does `file` hold the beginning of `whole`, but not all of it?
+fn starts(file: &Path, whole: &Path) -> bool {
+    let shorter = fs::metadata(file).is_ok_and(|m| m.is_file() && fs::metadata(whole).is_ok_and(|w| m.len() < w.len()));
+    shorter && fs::read(file).is_ok_and(|b| fs::read(whole).is_ok_and(|w| w.starts_with(&b)))
 }
 
 fn holds(file: &Path, content: &[u8]) -> bool {
@@ -868,6 +993,67 @@ mod tests {
         fs::create_dir_all(f.ws.join("new/docs")).unwrap();
         assert_eq!(code(folder.perform()), "ALREADY_EXISTS");
         assert!(f.ws.join("docs").exists() && f.ws.join("new/docs").exists());
+    }
+
+    #[test]
+    fn writing_and_undoing_never_replace_what_appears_at_the_last_moment() {
+        for lacks in [0, 1] {
+            let f = Fixture::new(&format!("race-place-{lacks}"));
+            let read = |p: &str| fs::read_to_string(f.ws.join(p)).unwrap();
+            let point = if lacks == 0 { "placing" } else { "no-link" };
+            disk::lacks(lacks);
+            let appear = |p: &str| {
+                let p = f.ws.join(p);
+                disk::when(point, move || fs::write(p, "someone else's").unwrap());
+            };
+            appear("new.txt");
+            let written = write_file(&f.a, &f.bak(), "new.txt", "N");
+            assert_eq!((read("new.txt").as_str(), written.is_err()), ("someone else's", true));
+
+            let deleted = delete_file(&f.a, &f.bak(), "a.txt").unwrap();
+            appear("a.txt");
+            assert_eq!(code(deleted.undo(&f.a, false)), "ALREADY_EXISTS");
+            assert_eq!(read("a.txt"), "someone else's");
+            fs::remove_file(f.ws.join("a.txt")).unwrap();
+            assert_eq!(code(deleted.undo(&f.a, false)), "ok");
+            assert_eq!(read("a.txt"), "A");
+            disk::lacks(0);
+        }
+    }
+
+    // Such as some USB sticks and network drives.
+    #[test]
+    fn a_disk_that_cannot_place_files_safely_keeps_them_as_they_are() {
+        let f = Fixture::new("poor-disk");
+        let read = |p: &str| fs::read_to_string(f.ws.join(p)).unwrap();
+        // Written before, by a version that still used a plain rename there.
+        fs::write(f.ws.join("b.txt"), "B").unwrap();
+        let earlier = write_file(&f.a, &f.bak(), "b.txt", "second").unwrap();
+        disk::lacks(2);
+        disk::when("trashed", || panic!("the old version was taken away"));
+        assert_eq!(code(write_file(&f.a, &f.bak(), "a.txt", "second")), "WRITE_UNSUPPORTED");
+        assert_eq!(code(write_file(&f.a, &f.bak(), "x/new.txt", "N")), "WRITE_UNSUPPORTED");
+        disk::when("", || ());
+        let names: Vec<_> = fs::read_dir(&f.ws).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!((names.len(), read("a.txt")), (3, "A".into()), "{names:?}");
+
+        // What is already in the trash can still come back, and never over another file.
+        assert_eq!(code(earlier.undo(&f.a, false)), "ok");
+        assert_eq!(read("b.txt"), "B");
+        let deleted = delete_file(&f.a, &f.bak(), "a.txt").unwrap();
+        let target = f.ws.join("a.txt");
+        disk::when("no-link", move || fs::write(target, "someone else's").unwrap());
+        assert_eq!(code(deleted.undo(&f.a, false)), "ALREADY_EXISTS");
+        assert_eq!(read("a.txt"), "someone else's");
+        fs::remove_file(f.ws.join("a.txt")).unwrap();
+        assert_eq!(code(deleted.undo(&f.a, false)), "ok");
+        assert_eq!(read("a.txt"), "A");
+        // The disk stops working between the check and the last step.
+        disk::lacks(0);
+        disk::when("trashed", || disk::lacks(2));
+        assert_eq!(code(write_file(&f.a, &f.bak(), "a.txt", "second")), "WRITE_UNSUPPORTED");
+        assert_eq!(read("a.txt"), "A");
+        disk::lacks(0);
     }
 
     #[test]

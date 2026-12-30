@@ -55,8 +55,14 @@ impl Fixture {
     }
     // Runs `job` in another process that dies at `point`, as if the app had been killed there.
     fn crash(&self, job: &str, point: &str) {
-        let out = child(&self.base, job).env("CRASH_AT", point).output().unwrap();
+        self.crash_on(0, job, point);
+    }
+    fn crash_on(&self, lacks: u8, job: &str, point: &str) {
+        let out = child(&self.base, job).env("DISK_LACKS", lacks.to_string()).env("CRASH_AT", point).output().unwrap();
         assert!(!out.status.success(), "{job} never got to {point}");
+    }
+    fn backups(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.base.join("data/backups")).unwrap().map(|e| e.unwrap().path()).collect()
     }
     fn undo_last(&self) -> Undone {
         let mut log = self.open();
@@ -348,7 +354,7 @@ fn a_replaced_file_stays_until_the_old_version_is_ready_to_go_back() {
     let task = log.begin("chat-1");
     log.write(&f.a, "a.txt", "second").unwrap();
     // The backup can't be read for now, or not all of it.
-    let backup = f.base.join("data/backups/0");
+    let backup = f.backups().pop().unwrap();
     fs::rename(&backup, f.base.join("away")).unwrap();
     for partial in [false, true] {
         if partial {
@@ -530,4 +536,116 @@ fn killed_while_trying_again_after_newer_tasks() {
     assert_eq!(offers.iter().map(|o| o.chat.as_str()).collect::<Vec<_>>(), ["chat-1", "chat-2"]);
     assert_eq!(log.undo(&f.a, offers[0].task).restored, 1);
     assert_eq!(f.read("a.txt"), "A");
+}
+
+#[test]
+fn a_lost_backup_is_never_mistaken_for_a_newer_one() {
+    for restart in [false, true] {
+        let f = Fixture::new(&format!("lost-backup-{restart}"));
+        let mut log = f.open();
+        let first = log.begin("chat-1");
+        log.delete(&f.a, "a.txt").unwrap();
+        fs::remove_file(f.backups().pop().unwrap()).unwrap();
+        assert_eq!(log.undo(&f.a, first).failed[0].code, "NO_BACKUP");
+        if restart {
+            drop(log);
+            log = f.open();
+        }
+        let second = log.begin("chat-2");
+        log.delete(&f.a, "b.txt").unwrap(); // as long as a.txt
+        assert_eq!(log.undo(&f.a, first).failed[0].code, "NO_BACKUP");
+        assert!(!f.ws.join("a.txt").exists());
+        assert_eq!(log.undo(&f.a, second).restored, 1);
+        assert_eq!(f.read("b.txt"), "B");
+    }
+}
+
+#[test]
+fn a_backup_with_other_contents_is_not_restored() {
+    let f = Fixture::new("other-backup");
+    let mut log = f.open();
+    let task = log.begin("chat-1");
+    log.write(&f.a, "a.txt", "second").unwrap();
+    let backup = f.backups().pop().unwrap();
+    fs::remove_file(&backup).unwrap();
+    fs::write(&backup, "X").unwrap(); // the right length
+    assert_eq!(log.undo(&f.a, task).failed[0].code, "NO_BACKUP");
+    assert_eq!(f.read("a.txt"), "second");
+}
+
+// Those had numbers for names, and copies from another disk didn't keep the date.
+#[test]
+fn backups_of_an_older_version_can_still_be_restored() {
+    let f = Fixture::new("old-backups");
+    let before = f.tree();
+    {
+        let mut log = f.open();
+        log.begin("chat-1");
+        log.write(&f.a, "a.txt", "second").unwrap();
+    }
+    let backup = f.backups().pop().unwrap();
+    fs::remove_file(&backup).unwrap();
+    fs::write(backup.with_file_name("0"), "A").unwrap();
+    let file = f.base.join("data/undo.jsonl");
+    let text = fs::read_to_string(&file).unwrap();
+    let name = backup.file_name().unwrap().to_str().unwrap();
+    fs::write(&file, text.replace(&format!("backups/{name}"), "backups/0").replace(",\"dated\":true", "")).unwrap();
+    assert_eq!(f.undo_last().restored, 1);
+    assert_eq!(f.tree(), before);
+}
+
+#[test]
+fn killed_on_a_disk_without_links() {
+    use crate::fs_tools::disk;
+    for (job, points) in [
+        ("new", &["temp", "no-link", "performed"][..]),
+        ("replace", &["temp", "backed-up", "trashed", "no-link", "performed"]),
+        ("delete", &["backed-up", "trashed", "performed"]),
+        ("undo-replace", &["undo-planned", "undo-trashed", "no-link", "undo-performed"]),
+        ("undo-delete", &["undo-planned", "no-link", "undo-performed"]),
+    ] {
+        for point in points {
+            let f = Fixture::new(&format!("kill-simple-{job}-{point}"));
+            let before = f.files();
+            f.crash_on(1, job, point);
+            disk::lacks(1);
+            let r = f.undo_last();
+            disk::lacks(0);
+            assert_eq!((failed(&r), r.unsure.len()), (vec![], 0), "{job} at {point}");
+            assert_eq!(f.files(), before, "{job} at {point}");
+        }
+    }
+}
+
+// The child can't move safely either, so this doesn't use its moves.
+#[test]
+fn a_copy_that_broke_off_can_be_tried_again() {
+    use crate::fs_tools::disk;
+    let f = Fixture::new("broken-copy");
+    let mut log = f.open();
+    log.begin("chat-1");
+    log.delete(&f.a, "a.txt").unwrap();
+    // As if killed while copying it back.
+    log.note(0, State::Undoing);
+    drop(log);
+    fs::write(f.ws.join("a.txt"), "").unwrap();
+    disk::lacks(2);
+    let r = f.undo_last();
+    assert_eq!((r.restored, r.failed[0].code), (0, "ALREADY_EXISTS"));
+    fs::remove_file(f.ws.join("a.txt")).unwrap();
+    assert_eq!(f.undo_last().restored, 1);
+    disk::lacks(0);
+    assert_eq!(f.read("a.txt"), "A");
+}
+
+// Another program that still has the file open can change the linked backup too.
+#[test]
+fn a_backup_that_was_changed_in_place_is_not_restored() {
+    let f = Fixture::new("changed-backup");
+    let mut log = f.open();
+    let task = log.begin("chat-1");
+    log.delete(&f.a, "a.txt").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(f.backups().pop().unwrap(), "X").unwrap();
+    assert_eq!(log.undo(&f.a, task).failed[0].code, "NO_BACKUP");
 }

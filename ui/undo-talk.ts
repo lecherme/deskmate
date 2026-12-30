@@ -9,7 +9,7 @@ const REASONS: Record<string, (origin: string) => string> = {
   NOT_FOUND: (origin) => `它已经不在这里了。找到后可以自己移回 ${origin}`,
   ALREADY_EXISTS: (origin) => `${origin} 已经有一个同名文件，我没有盖掉它。先把那个改名或移走，再试一次`,
   TRASH_FAILED: () => "现在的版本没能放进废纸篓，所以先没动。可以再试一次",
-  NO_BACKUP: () => "读不到备份，所以先没动。可以去废纸篓里找原来的版本",
+  NO_BACKUP: () => "备份读不到，或已经不是原来的内容，所以先没动。可以去废纸篓里找原来的版本",
   MOVE_UNSUPPORTED: (origin) => `这个磁盘不支持安全地移动，请自己移回 ${origin}`,
   READ_ONLY: () => "这个文件夹现在是只读的。在下面的“能看到”里允许修改，再试一次",
   NOT_ALLOWED: () => "这个文件夹已经不在共享里了。重新添加并允许修改，再试一次",
