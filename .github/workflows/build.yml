@@ -45,6 +45,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -58,3 +60,14 @@ jobs:
           defaults read /Applications/Safari.app/Contents/Info CFBundleShortVersionString
       - run: npm run tauri build -- --debug --no-bundle --features window-test
       - run: node test/window/run.mjs src-tauri/target/debug/deskmate
+      # Only on this branch: the version that failed on the user's Mac must fail here too.
+      - if: always()
+        run: |
+          git show de06d6d:ui/pdf.ts > ui/pdf.ts
+          npm run tauri build -- --debug --no-bundle --features window-test > /dev/null
+          if node test/window/run.mjs src-tauri/target/debug/deskmate > old.log 2>&1; then code=0; else code=$?; fi
+          cat old.log
+          [ "$code" != 0 ]
+          grep -q "FAIL  read pages.pdf" old.log
+          grep -q "FAIL  read long.pdf" old.log
+          grep -q "ok    read contract.docx" old.log
