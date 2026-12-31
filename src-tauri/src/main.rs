@@ -8,6 +8,8 @@ mod file_kind;
 mod fs_tools;
 mod trash;
 mod undo_log;
+#[cfg(feature = "window-test")]
+mod window_test;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -280,9 +282,16 @@ async fn complete(state: State<'_, ApiKey>, cancel: State<'_, Cancel>, body: Val
     }
 }
 
+#[cfg(not(feature = "window-test"))]
+fn model_url() -> String {
+    "https://api.minimaxi.com/anthropic/v1/messages".into()
+}
+#[cfg(feature = "window-test")]
+use window_test::model_url;
+
 async fn post(key: String, body: Value) -> Result<Value, String> {
     let res = reqwest::Client::new()
-        .post("https://api.minimaxi.com/anthropic/v1/messages")
+        .post(model_url())
         .timeout(Duration::from_secs(300))
         .header("x-api-key", key)
         .header("anthropic-version", "2023-06-01")
@@ -299,7 +308,10 @@ async fn post(key: String, body: Value) -> Result<Value, String> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "window-test")]
+    let builder = window_test::drive(builder);
+    builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let home = app.path().home_dir()?.canonicalize()?;

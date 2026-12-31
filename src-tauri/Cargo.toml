@@ -3,6 +3,10 @@ name = "deskmate"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Only for test/window/run.mjs. Never in a release build: window_test.rs refuses to compile there.
+window-test = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
