@@ -88,15 +88,16 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
     }
     usage.input += res.usage.input;
     usage.output += res.usage.output;
-    // Keep every block, including thinking, exactly as the model sent it.
-    push({ role: "assistant", content: res.content });
-    onEvent?.({ type: "assistant", content: res.content });
+    // Keep every block, including thinking, exactly as the model sent it, apart from unusable call ids.
+    const content = withUniqueIds(res.content);
+    push({ role: "assistant", content });
+    onEvent?.({ type: "assistant", content });
 
-    text = res.content
+    text = content
       .filter((b): b is TextBlock => b.type === "text")
       .map((b) => b.text)
       .join("");
-    const calls = res.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
+    const calls = content.filter((b): b is ToolUseBlock => b.type === "tool_use");
 
     if (calls.length === 0 && inbox.length && !signal?.aborted) {
       push({ role: "user", content: (plan ? PLAN_NOTE : "") + inbox.splice(0).join("\n") });
@@ -115,7 +116,7 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
     }
 
     // Cut off by the token limit: the last call's arguments may be incomplete, such as half a file.
-    const cut = res.stopReason === "max_tokens" ? calls.find((c) => c === res.content.at(-1)) : undefined;
+    const cut = res.stopReason === "max_tokens" ? calls.find((c) => c === content.at(-1)) : undefined;
     const whole = calls.filter((c) => c !== cut);
     const decided = inbox.length ? new Map<string, Decision>() : await askForAll(whole, byName, ctx, plan, opts.approve);
     const results: ContentBlock[] = [];
@@ -145,6 +146,21 @@ export const PLAN_NOTE =
 // Goes in front of what the user said mid-run; the chat finds those messages by it.
 export const INTERJECT_NOTE =
   "[deskmate] The user sent this while you were working. Steps marked INTERRUPTED were not run. Follow the new message, and carry on with the rest of the task unless it says otherwise.\n\n";
+
+// Approvals, results and the chat all find a call by its id. If two calls shared one, the user's
+// yes to one would count for the other, so a missing or repeated id is replaced by a new one.
+function withUniqueIds(content: ContentBlock[]): ContentBlock[] {
+  const sent = new Set(content.map((b) => (b as ToolUseBlock).id));
+  const used = new Set<string>();
+  return content.map((b) => {
+    if (b.type !== "tool_use") return b;
+    const c = b as ToolUseBlock;
+    let id = c.id;
+    for (let n = 2; !id || used.has(id) || (id !== c.id && sent.has(id)); n++) id = `${c.id || "call"}-${n}`;
+    used.add(id);
+    return id === c.id ? c : { ...c, id };
+  });
+}
 
 async function needsApproval(tool: Tool, call: ToolUseBlock, ctx: ToolContext): Promise<boolean> {
   return tool.kind === "destructive" || !!(await tool.needsApproval?.(call.input, ctx));

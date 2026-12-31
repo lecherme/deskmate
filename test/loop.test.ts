@@ -72,6 +72,34 @@ describe("runAgent", () => {
     expect(asked).toBe(2);
   });
 
+  it("runs only what the user agreed to when the model repeats or leaves out call ids", async () => {
+    for (const ids of [["x", "x", "x-2"], ["", "", ""], [undefined, "x", "x"]]) {
+      for (const agreed of [0, 1, 2]) {
+        const runs: unknown[] = [];
+        const del: Tool = {
+          kind: "destructive",
+          spec: { name: "del", description: "", input_schema: { type: "object" } } as Tool["spec"],
+          snapshot: async (input: any) => `was ${input.n}`,
+          run: async (input: any, _ctx, approved) => (runs.push([input.n, approved]), "ok"),
+        };
+        const { model, requests } = scripted(ids.map((id, n) => call(id as string, "del", { n })), [text("done")]);
+        const asked: string[] = [];
+        await runAgent({
+          model, tools: [del], system: "s", task: "t", ctx: { workspace: "" },
+          approve: async (calls) => (asked.push(...calls.map((c) => c.id)), calls.map((_, i) => i === agreed)),
+        });
+        expect(runs).toEqual([[agreed, `was ${agreed}`]]);
+        // The card, the chat and the API all go by id, so what is kept must be unique and match.
+        const [sent, results] = requests[1].messages.slice(-2).map((m) => m.content as any[]);
+        const kept = sent.map((b) => b.id);
+        expect(new Set(kept).size).toBe(3);
+        expect(kept.every(Boolean)).toBe(true);
+        expect(asked).toEqual(kept);
+        expect(results.map((b) => b.tool_use_id)).toEqual(kept);
+      }
+    }
+  });
+
   it("continues from history without changing it", async () => {
     const workspace = await ws();
     const first = await runAgent({ model: scripted([text("hi")]).model, tools: [], system: "s", task: "a", ctx: { workspace } });

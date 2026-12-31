@@ -61,6 +61,12 @@ fn excel_error(e: XlsxError) -> ToolError {
     }
 }
 
+// Counts text as it is written out, because that can be far more than the file holds.
+fn count(size: &mut usize, text: &str) -> Result<(), ToolError> {
+    *size += text.len();
+    if *size > MAX_TEXT { Err(too_large()) } else { Ok(()) }
+}
+
 fn too_large() -> ToolError {
     err("TOO_LARGE", "The file holds too much to read", "Tell the user it is too large to read.")
 }
@@ -106,7 +112,7 @@ fn headings(styles: &str) -> Result<HashMap<String, usize>, ToolError> {
                     "style" => id = attr(&e, "styleId").unwrap_or_default(),
                     "name" if value.eq_ignore_ascii_case("title") => style.0 = Some(1),
                     "name" => {
-                        if let Some(n) = value.to_lowercase().strip_prefix("heading ").and_then(|n| n.parse().ok()) {
+                        if let Some(n) = value.to_lowercase().strip_prefix("heading ").and_then(|n| n.parse().ok()).filter(|n| (1..=9).contains(n)) {
                             style.0 = Some(n);
                         }
                     }
@@ -164,7 +170,7 @@ fn word(bytes: &[u8]) -> Lines {
     let styles = if has("word/styles.xml") { headings(&part(&mut zip, "word/styles.xml")?)? } else { HashMap::new() };
     let body = part(&mut zip, "word/document.xml")?;
 
-    let mut out = Vec::new();
+    let (mut out, mut size) = (Vec::new(), 0);
     // Stacks: a paragraph can hold a text box with its own paragraphs, a cell can hold a table.
     let mut paragraphs: Vec<Paragraph> = Vec::new();
     let mut rows: Vec<Row> = Vec::new();
@@ -204,12 +210,16 @@ fn word(bytes: &[u8]) -> Lines {
                     ("pic" | "imagedata", Some(p)) => p.text.push_str("[picture]"),
                     ("gridSpan", _) => {
                         if let (Some(row), Some(n)) = (rows.last_mut(), value.filter(|n| n != "1")) {
-                            row.note.push_str(&format!(" (spans {n} columns)"));
+                            let note = format!(" (spans {n} columns)");
+                            count(&mut size, &note)?;
+                            row.note.push_str(&note);
                         }
                     }
                     ("vMerge", _) if value.as_deref() != Some("restart") => {
                         if let Some(row) = rows.last_mut() {
-                            row.note.push_str("(merged with the cell above)");
+                            let note = "(merged with the cell above)";
+                            count(&mut size, note)?;
+                            row.note.push_str(note);
                         }
                     }
                     _ => {}
@@ -231,6 +241,7 @@ fn word(bytes: &[u8]) -> Lines {
                 "t" => in_text = false,
                 "p" => {
                     let p = paragraphs.pop().unwrap_or_default();
+                    count(&mut size, &p.text)?;
                     let text = one_line(&p.text);
                     if text.is_empty() {
                         continue;
@@ -252,7 +263,10 @@ fn word(bytes: &[u8]) -> Lines {
                 "tr" => {
                     let line = format!("| {} |", rows.pop().unwrap_or_default().cells.join(" | "));
                     match rows.last_mut() {
-                        Some(outer) => outer.cell.push_str(&format!(" {line}")),
+                        Some(outer) => {
+                            count(&mut size, &line)?;
+                            outer.cell.push_str(&format!(" {line}"));
+                        }
                         None => out.push(line),
                     }
                 }
@@ -307,10 +321,7 @@ fn excel(bytes: &[u8]) -> Lines {
                 (None, None) => continue,
             };
             let text = format!("{}{}: {value}", name(c.pos), merged.get(&c.pos).map_or(String::new(), |d| format!(" (merged {})", area(d))));
-            size += text.len();
-            if size > MAX_TEXT {
-                return Err(too_large());
-            }
+            count(&mut size, &text)?;
             match out.last_mut() {
                 Some(line) if last == Some(c.pos.0) => line.push_str(&format!(" | {text}")),
                 _ => out.push(text),
@@ -478,5 +489,31 @@ mod tests {
         let bomb = zipped(&[("word/document.xml", &huge)]);
         assert!(bomb.len() < 1_000_000);
         assert_eq!(lines_of(WORD, &bomb).unwrap().unwrap_err().code, "TOO_LARGE");
+    }
+
+    #[test]
+    fn takes_only_real_heading_levels() {
+        for (n, line) in [("0", "字"), ("1", "# 字"), ("9", "######### 字"), ("10", "字"), ("100000", "字"), ("18446744073709551615", "字")] {
+            let styles = format!(r#"<w:styles><w:style w:styleId="a"><w:name w:val="heading {n}"/></w:style></w:styles>"#);
+            let body = r#"<w:document><w:p><w:pPr><w:pStyle w:val="a"/></w:pPr><w:r><w:t>字</w:t></w:r></w:p></w:document>"#;
+            let lines = lines_of(WORD, &zipped(&[("word/styles.xml", &styles), ("word/document.xml", body)])).unwrap();
+            assert_eq!(lines.map_err(|e| e.message).unwrap(), [line], "heading {n}");
+        }
+    }
+
+    #[test]
+    fn says_too_large_when_a_word_file_holds_too_much_text() {
+        let long = format!("<w:p><w:t>{}</w:t></w:p>", "a".repeat(MAX_TEXT + 1));
+        let many = format!("<w:p><w:t>{}</w:t></w:p>", "a".repeat(MAX_TEXT / 50)).repeat(51);
+        let in_cells = format!("<w:tbl><w:tr>{}</w:tr></w:tbl>", format!("<w:tc>{}</w:tc>", &many[..many.len() / 51]).repeat(51));
+        // Short in the file, long once written out.
+        let notes = format!("<w:tr><w:tc>{}</w:tc></w:tr>", "<w:vMerge/>".repeat(MAX_TEXT / 28 + 1));
+        // Every level around a table copies it and marks its bars again.
+        let nested = "<w:tr><w:tc></w:tc><w:tc>".repeat(600) + &"</w:tc></w:tr>".repeat(600);
+        for (name, body) in [("long", long), ("many", many), ("in cells", in_cells), ("notes", notes), ("nested", nested)] {
+            let file = zipped(&[("word/document.xml", &format!("<w:document>{body}</w:document>"))]);
+            let code = lines_of(WORD, &file).unwrap().map_or_else(|e| e.code, |_| "was read");
+            assert_eq!(code, "TOO_LARGE", "{name}");
+        }
     }
 }
