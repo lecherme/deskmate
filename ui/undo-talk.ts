@@ -13,6 +13,8 @@ export function outcome({ restored, failed, unsure }: Undone): string {
 const REASONS: Record<string, (origin: string) => string> = {
   CHANGED: () => "你后来改过或移走了它，我没有动。想要原来的版本，可以去废纸篓里找",
   NOT_SAME: (origin) => `这里现在的文件不是当初移过去的那个（也可能是别的软件重新保存过），我没有动。要还原，请自己把对的那个移回 ${origin}`,
+  NOT_OURS: () => "内容虽然一样，但这不是当初写的那个文件（可能是你自己新建或重新保存的），我没有动。不想要它，可以自己删掉；如果当初替换过旧文件，旧的在废纸篓里",
+  NO_RECORD: () => "这条撤销记录是旧版本留下的，没法确认这就是当初写的那个文件，我没有动。不想要它，可以自己删掉；如果当初替换过旧文件，旧的在废纸篓里",
   NOT_FOUND: (origin) => `它已经不在这里了。找到后可以自己移回 ${origin}`,
   ALREADY_EXISTS: (origin) => `${origin} 已经有一个同名文件，我没有盖掉它。先把那个改名或移走，再试一次`,
   TRASH_FAILED: () => "现在的版本没能放进废纸篓，所以先没动。可以再试一次",

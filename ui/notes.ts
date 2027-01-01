@@ -15,6 +15,8 @@ export const folderList = ([workspace, ...shared]: Folder[]) =>
 const WHY: Record<string, (origin: string) => string> = {
   CHANGED: () => "the user has edited, moved or replaced it since, so it was left alone",
   NOT_SAME: () => "the file there now is not the one you moved there, so it was left alone",
+  NOT_OURS: () => "the file there now has the same text but is not the one you wrote; the user may have made it, so it was left alone",
+  NO_RECORD: () => "there is no record of whether the file there now is the one you wrote, so it was left alone",
   NOT_FOUND: () => "it is no longer there",
   ALREADY_EXISTS: (origin) => `there is another file at ${origin}. That one was not restored by the undo; it is not the file you changed, and it was left alone`,
   NO_BACKUP: () => "the backup of the old version can't be used; it may still be in the trash",

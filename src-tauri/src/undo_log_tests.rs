@@ -158,8 +158,8 @@ fn a_task_can_be_undone_after_a_restart() {
 #[test]
 fn killed_during_a_change() {
     for (job, points) in [
-        ("new", &["planned", "temp", "linked", "performed"][..]),
-        ("replace", &["planned", "temp", "backed-up", "trashed", "linked", "performed"]),
+        ("new", &["planned", "temp", "saved", "linked", "performed"][..]),
+        ("replace", &["planned", "temp", "saved", "backed-up", "trashed", "linked", "performed"]),
         ("delete", &["planned", "backed-up", "trashed", "performed"]),
         ("move", &["planned", "folders", "performed"]),
     ] {
@@ -605,8 +605,8 @@ fn backups_of_an_older_version_can_still_be_restored() {
 #[test]
 fn killed_on_a_disk_without_links() {
     for (job, points) in [
-        ("new", &["temp", "no-link", "performed"][..]),
-        ("replace", &["temp", "backed-up", "trashed", "no-link", "performed"]),
+        ("new", &["temp", "saved", "no-link", "performed"][..]),
+        ("replace", &["temp", "saved", "backed-up", "trashed", "no-link", "performed"]),
         ("delete", &["backed-up", "trashed", "performed"]),
         ("undo-replace", &["undo-planned", "undo-trashed", "no-link", "undo-performed"]),
         ("undo-delete", &["undo-planned", "no-link", "undo-performed"]),
@@ -749,4 +749,97 @@ fn an_undo_says_where_each_file_is_now() {
         told(&r),
         (vec![at("b.txt", Some("b.txt")), at("papers/new.txt", None), at("papers", Some("docs")), at("docs/a.txt", Some("a.txt"))], vec![])
     );
+}
+
+fn codes(r: &Undone) -> Vec<&str> {
+    r.failed.iter().map(|f| f.code).collect()
+}
+
+// Also when the disk gives the new file the number of the old one, as Linux disks often do.
+#[test]
+fn a_file_the_user_made_with_the_same_contents_is_not_undone() {
+    for (path, moved_away) in [("new.txt", false), ("new.txt", true), ("a.txt", false), ("a.txt", true)] {
+        let f = Fixture::new(&format!("same-contents-{path}-{moved_away}"));
+        let mut log = f.open();
+        let task = log.begin("c");
+        log.put(&f.a, path, "N").unwrap();
+        if moved_away {
+            fs::rename(f.ws.join(path), f.base.join("elsewhere")).unwrap();
+        } else {
+            fs::remove_file(f.ws.join(path)).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(f.ws.join(path), "N").unwrap();
+        let theirs = file_id(&f.a, path).unwrap();
+        let r = log.undo(&f.a, task);
+        assert_eq!((r.restored, codes(&r)), (0, vec!["NOT_OURS"]), "{path} {moved_away}");
+        assert_eq!(file_id(&f.a, path).unwrap(), theirs);
+        // Still so after a restart, and the old version isn't lost.
+        drop(log);
+        assert_eq!(codes(&f.undo_last()), ["NOT_OURS"]);
+        assert_eq!(f.backups().len(), usize::from(path == "a.txt"));
+    }
+}
+
+#[test]
+fn a_log_that_does_not_say_which_file_was_written_leaves_it_alone() {
+    for path in ["new.txt", "a.txt"] {
+        let f = Fixture::new(&format!("older-write-{path}"));
+        let mut log = f.open();
+        log.begin("c");
+        log.put(&f.a, path, "N").unwrap();
+        drop(log);
+        let file = f.base.join("data/undo.jsonl");
+        let lines = fs::read_to_string(&file).unwrap();
+        let older: Vec<String> = lines
+            .lines()
+            .map(|l| match serde_json::from_str::<serde_json::Value>(l) {
+                Ok(mut v) => {
+                    if let Some(w) = v.pointer_mut("/Item/change/Written").and_then(|w| w.as_object_mut()) {
+                        w.remove("new");
+                    }
+                    v.to_string()
+                }
+                Err(_) => l.into(),
+            })
+            .collect();
+        fs::write(&file, older.join("\n")).unwrap();
+        assert_eq!(codes(&f.undo_last()), ["NO_RECORD"], "{path}");
+        assert_eq!(f.read(path), "N");
+        assert_eq!(f.backups().len(), usize::from(path == "a.txt"));
+    }
+}
+
+// Without hard links the old version comes back as a copy, which earlier steps have to know.
+#[test]
+fn several_writes_to_one_file_can_all_be_undone() {
+    for lacks in [0, 1] {
+        let f = Fixture::new(&format!("writes-{lacks}"));
+        let before = f.files();
+        disk::lacks(lacks);
+        let mut log = f.open();
+        let task = log.begin("c");
+        log.put(&f.a, "new.txt", "1").unwrap();
+        log.put(&f.a, "new.txt", "2").unwrap();
+        log.move_file(&f.a, "new.txt", "docs/new.txt").unwrap();
+        log.put(&f.a, "docs/new.txt", "3").unwrap();
+        log.remove(&f.a, "docs/new.txt").unwrap();
+        let r = log.undo(&f.a, task);
+        disk::lacks(0);
+        assert_eq!((r.restored, failed(&r)), (5, vec![]), "{lacks}");
+        assert_eq!(f.files(), before);
+    }
+}
+
+#[test]
+fn a_written_file_saved_again_in_place_can_still_be_undone() {
+    let f = Fixture::new("in-place");
+    let before = f.files();
+    let mut log = f.open();
+    let task = log.begin("c");
+    log.put(&f.a, "new.txt", "N").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(f.ws.join("new.txt"), "N").unwrap();
+    assert_eq!(log.undo(&f.a, task).restored, 1);
+    assert_eq!(f.files(), before);
 }

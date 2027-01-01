@@ -340,3 +340,18 @@ it("tells the model about each file of an undo: where it is now, and why", async
   );
   expect(ui.entries.findLast((e: any) => e.kind === "user").text).toBe("刚才的撤销都成功了吗？");
 });
+
+it("shows which of two folders with the same name a file to delete is in", async () => {
+  const shared = (path: string) => ({ path, name: "项目", writable: true });
+  rust.commands.list_folders = () => [work, shared("/h/工作/项目"), shared("/h/私人/项目")];
+  rust.commands.file_id = () => "1";
+  const ui = await open();
+  rust.commands.complete = () => (called("complete").length === 1
+    ? reply(...["工作", "私人"].map((d, i) => ({ ...use("delete_file", { path: `/h/${d}/项目/a.txt` }), id: `t${i}` })))
+    : reply(say("ok")));
+  const sending = send(ui, "delete both");
+  await vi.waitFor(() => expect(ui.asks).toHaveLength(2));
+  expect(ui.asks.map((a: any) => a.file)).toEqual(["工作/项目/a.txt", "私人/项目/a.txt"]);
+  ui.answer(false);
+  await sending;
+});

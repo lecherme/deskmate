@@ -248,13 +248,20 @@ impl Log {
     }
 
     fn run(&mut self, change: Change) -> Result<(), ToolError> {
-        let item = Item { n: self.number(), task: self.task, chat: self.chat.clone(), change, state: State::Started };
-        self.append(&LineRef::Item(&item), true).map_err(|e| ToolError {
-            code: "LOG_FAILED",
-            message: format!("Could not save the undo information, so nothing was changed: {e}"),
-            hint: Some("Don't retry. Tell the user; the disk may be full."),
-        })?;
+        let mut item = Item { n: self.number(), task: self.task, chat: self.chat.clone(), change, state: State::Started };
+        let save = |item: &Item| {
+            self.append(&LineRef::Item(item), true).map_err(|e| ToolError {
+                code: "LOG_FAILED",
+                message: format!("Could not save the undo information, so nothing was changed: {e}"),
+                hint: Some("Don't retry. Tell the user; the disk may be full."),
+            })
+        };
+        save(&item)?;
         step("planned");
+        if item.change.make()? {
+            save(&item).inspect_err(|_| item.change.abandon())?;
+            step("saved");
+        }
         let result = item.change.perform();
         step("performed");
         // A step that failed may still have done something.

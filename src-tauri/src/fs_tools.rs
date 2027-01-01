@@ -212,8 +212,9 @@ fn document_part(path: &str, kind: &str, lines: &[String], offset: Option<usize>
 pub enum Change {
     // `created`: folders the change has to create, deepest first.
     Moved { from: String, to: String, src: PathBuf, dst: PathBuf, mark: String, created: Vec<PathBuf> },
-    // `old` is the version it replaces, if there is one. The new one is prepared in `temp`.
-    Written { path: String, file: PathBuf, content: String, temp: PathBuf, old: Option<Old>, created: Vec<PathBuf> },
+    // `old` is the version it replaces, if there is one. The new one is prepared in `temp`, and
+    // `new` is its mark. Logs of older versions don't have that.
+    Written { path: String, file: PathBuf, content: String, temp: PathBuf, old: Option<Old>, created: Vec<PathBuf>, #[serde(default)] new: Option<String> },
     Deleted { path: String, file: PathBuf, old: Old },
 }
 
@@ -257,6 +258,12 @@ fn mark(p: &Path) -> Option<String> {
 fn same_file(a: &str, b: &str) -> bool {
     let (a, b): (Vec<&str>, Vec<&str>) = (a.split(' ').collect(), b.split(' ').collect());
     a[0] == b[0] && (a.len() < 4 || b.len() < 4 || a[3] == b[3])
+}
+
+// For when a mistake would take away someone else's file: without a birth time the number alone
+// isn't enough, since a new file may have got it.
+fn surely_same_file(a: &str, b: &str) -> bool {
+    a == b || (same_file(a, b) && a.split(' ').nth(3).is_some_and(|born| born != "0"))
 }
 
 // Renames only if nothing is at `to`. The system checks and renames in one go, so a file that
@@ -528,7 +535,7 @@ pub fn plan_write(access: &Access, backups: &Path, path: &str, content: &str) ->
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let temp = file.with_file_name(format!(".deskmate-{}-{now}.tmp", std::process::id()));
     let created = missing_parents(&file);
-    Ok(Change::Written { path: path.into(), file, content: content.into(), temp, old, created })
+    Ok(Change::Written { path: path.into(), file, content: content.into(), temp, old, created, new: None })
 }
 
 pub fn plan_move(access: &Access, from: &str, to: &str) -> Result<Change, ToolError> {
@@ -559,15 +566,19 @@ pub fn plan_delete(access: &Access, backups: &Path, path: &str) -> Result<Change
     Ok(Change::Deleted { path: path.into(), file, old })
 }
 
-fn write(file: &Path, content: &str, temp: &Path, old: Option<&Old>) -> Result<(), ToolError> {
+fn write_temp(file: &Path, content: &str, temp: &Path, replaces: bool) -> Result<(), ToolError> {
     use std::io::Write;
+    fs::create_dir_all(file.parent().unwrap())?;
     let mut f = fs::File::create_new(temp)?;
     f.write_all(content.as_bytes())?;
-    if old.is_some() {
+    if replaces {
         f.set_permissions(fs::metadata(file)?.permissions())?;
     }
     f.sync_all()?;
-    step("temp");
+    Ok(())
+}
+
+fn write(file: &Path, temp: &Path, old: Option<&Old>) -> Result<(), ToolError> {
     let failed = |e: std::io::Error| match unsupported(&e) {
         true => err(
             "WRITE_UNSUPPORTED",
@@ -592,6 +603,23 @@ fn write(file: &Path, content: &str, temp: &Path, old: Option<&Old>) -> Result<(
 }
 
 impl Change {
+    // Writes the new version, but not yet where it belongs, and returns true if `new` has to be
+    // saved before perform(): an undo must know that very file, also after a crash.
+    pub fn make(&mut self) -> Result<bool, ToolError> {
+        let Change::Written { file, content, temp, old, new, .. } = &mut *self else { return Ok(false) };
+        let made = write_temp(file, content, temp, old.is_some());
+        *new = mark(temp);
+        made.inspect_err(|_| self.abandon())?;
+        step("temp");
+        Ok(true)
+    }
+
+    // Removes what make() did.
+    pub fn abandon(&self) {
+        self.clean_up();
+        self.remove_folders();
+    }
+
     pub fn perform(&self) -> Result<(), ToolError> {
         match self {
             Change::Moved { src, dst, .. } => {
@@ -602,13 +630,7 @@ impl Change {
                     move_error(e, src, dst)
                 })
             }
-            Change::Written { file, content, temp, old, .. } => {
-                fs::create_dir_all(file.parent().unwrap())?;
-                write(file, content, temp, old.as_ref()).inspect_err(|_| {
-                    self.clean_up();
-                    self.remove_folders();
-                })
-            }
+            Change::Written { file, temp, old, .. } => write(file, temp, old.as_ref()).inspect_err(|_| self.abandon()),
             Change::Deleted { file, old, .. } => discard(file, old),
         }
     }
@@ -739,10 +761,10 @@ impl Change {
         self.places()[0]
     }
 
-    // A restored file may be a copy with a new mark. If this change moved the file before that,
+    // A restored file may be a copy with a new mark. If this change moved or wrote the file before that,
     // it takes over the new mark, so that its own undo still knows the file. True if it did.
     pub fn follow(&mut self, undone: &Change) -> bool {
-        let (Change::Moved { mark: known, .. }, Some(now)) = (&mut *self, mark(undone.origin())) else { return false };
+        let (Change::Moved { mark: known, .. } | Change::Written { new: Some(known), .. }, Some(now)) = (&mut *self, mark(undone.origin())) else { return false };
         let before = match undone {
             Change::Moved { mark, .. } => mark,
             Change::Written { old: Some(old), .. } | Change::Deleted { old, .. } => &old.mark,
@@ -771,13 +793,18 @@ impl Change {
                 }
                 _ => plan_move(access, &dst.to_string_lossy(), &src.to_string_lossy()).and_then(|back| back.perform()),
             },
-            Change::Written { path, file, content, old, .. } => allowed(file).and_then(|file| {
+            Change::Written { path, file, content, old, new, .. } => allowed(file).and_then(|file| {
                 let ready = old.as_ref().map(|old| prepare(old, &file).map(|temp| (temp, old))).transpose()?;
                 if !half {
-                    let gone = if holds(&file, content.as_bytes()) {
-                        to_trash(&file).map_err(|message| ToolError { code: "TRASH_FAILED", message, hint: None })
-                    } else {
-                        Err(ToolError { code: "CHANGED", message: format!("{path} was changed since"), hint: None })
+                    // The same text isn't enough: the user may have made this file themselves.
+                    let refuse = |code, why| Err(ToolError { code, message: format!("{path} {why}"), hint: None });
+                    let gone = match (new, mark(&file)) {
+                        _ if !holds(&file, content.as_bytes()) => refuse("CHANGED", "was changed since"),
+                        (None, _) => refuse("NO_RECORD", "may not be the file that was written"),
+                        (Some(new), Some(now)) if surely_same_file(new, &now) => {
+                            to_trash(&file).map_err(|message| ToolError { code: "TRASH_FAILED", message, hint: None })
+                        }
+                        _ => refuse("NOT_OURS", "is not the file that was written"),
                     };
                     gone.inspect_err(|_| {
                         if let Some((temp, _)) = &ready {
@@ -815,7 +842,10 @@ mod tests {
     use crate::access::Folder;
 
     fn run(change: Result<Change, ToolError>) -> Result<Change, ToolError> {
-        change.and_then(|c| c.perform().map(|_| c))
+        change.and_then(|mut c| {
+            c.make()?;
+            c.perform().map(|_| c)
+        })
     }
     fn write_file(a: &Access, backups: &Path, path: &str, content: &str) -> Result<Change, ToolError> {
         run(plan_write(a, backups, path, content))
@@ -862,6 +892,20 @@ mod tests {
 
     fn code<T>(r: Result<T, ToolError>) -> &'static str {
         r.err().map_or("ok", |e| e.code)
+    }
+
+    #[test]
+    fn a_reused_number_is_not_the_same_file() {
+        for (known, now, same) in [
+            ("5 1 100 90", "5 1 100 90", true),
+            ("5 1 100 90", "5 1 200 90", true), // saved again in place
+            ("5 1 100 90", "5 1 200 190", false),
+            ("5 1 100 90", "6 1 100 90", false),
+            ("5 1 100 0", "5 1 100 0", true),
+            ("5 1 100 0", "5 1 200 0", false), // a disk without birth times
+        ] {
+            assert_eq!(surely_same_file(known, now), same, "{known} / {now}");
+        }
     }
 
     #[test]

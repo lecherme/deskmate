@@ -14,11 +14,23 @@ const base = (p: string) => p.split("/").pop() || p;
 const dir = (p: string) => p.split("/").slice(0, -1).join("/");
 const place = (d: string) => (d && d !== "." ? `「${d}」` : "工作文件夹");
 
+// A shared folder's name, with as many of the folders above it as it takes to tell it from the
+// others. It also must not look like a folder inside another one.
+function label(f: Folder, shared: Folder[]): string {
+  const parts = f.path.split("/");
+  const others = shared.filter((o) => o !== f);
+  for (let n = 1; n < parts.length; n++) {
+    const tail = parts.slice(-n).join("/");
+    if (!others.some((o) => o.path.endsWith(`/${tail}`) || (n > 1 && o.name === parts.at(-n)))) return tail;
+  }
+  return f.path;
+}
+
 // Full paths are long; show them from the shared folder's name on.
 export function short(p: string, folders: Folder[]): string {
   const f = folders.find((f) => p === f.path || p.startsWith(`${f.path}/`));
   if (!f) return p;
-  return f === folders[0] ? p.slice(f.path.length + 1) || "." : f.name + p.slice(f.path.length);
+  return f === folders[0] ? p.slice(f.path.length + 1) || "." : label(f, folders.slice(1)) + p.slice(f.path.length);
 }
 
 // Models sometimes leave out arguments, so nothing here may assume they are present.
