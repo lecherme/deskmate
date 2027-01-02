@@ -65,9 +65,9 @@ const model: ModelClient = {
       },
     });
     return {
-      content: res.content as ContentBlock[],
-      stopReason: res.stop_reason,
-      usage: { input: res.usage.input_tokens, output: res.usage.output_tokens },
+      content: res?.content as ContentBlock[],
+      stopReason: res?.stop_reason,
+      usage: { input: res?.usage?.input_tokens ?? 0, output: res?.usage?.output_tokens ?? 0 },
     };
   },
 };

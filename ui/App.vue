@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { invoke } from "@tauri-apps/api/core";
 import { computed, nextTick, onMounted, ref } from "vue";
-import type { ApprovalRequest, Mode, RunStatus } from "../src/core/loop.js";
+import type { ApprovalRequest, Mode, RunResult, RunStatus } from "../src/core/loop.js";
 import { repairHistory } from "../src/core/history.js";
 import type { Message } from "../src/core/types.js";
 import { runTask } from "./agent.js";
@@ -61,6 +61,7 @@ const STOPPED: Record<Exclude<RunStatus, "done" | "stopped">, string> = {
   truncated: "回答太长，被截断了。",
   loop: "它一直在重复同样的操作，已自动停止。",
   error: "调用模型出错了。",
+  bad_reply: "模型这次返回的内容不完整，没法接着做。做完的步骤会保留，可以说“继续”再试一次。",
 };
 
 function toAsk({ id, name, input }: ApprovalRequest): Ask {
@@ -258,49 +259,65 @@ async function run(task: string, mode: Mode, note = "") {
   busy.value = true;
   stopper = new AbortController(); // before the first await, so the stop button works from the start
   planReady.value = false;
-  if (!chatId.value) {
-    chatId.value = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    promptFolders = knownFolders = folders.value;
-    await save({ type: "meta", title: task.split("\n")[0].slice(0, 40), folder: chatFolder.value, folders: folders.value });
-    chats.value = await listChats();
+  let changed = 0, taskId = 0;
+  const said: Message[] = []; // kept here, so that nothing is forgotten if the run breaks off
+  let r: RunResult | undefined, broke: any;
+  try {
+    if (!chatId.value) {
+      chatId.value = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      promptFolders = knownFolders = folders.value;
+      await save({ type: "meta", title: task.split("\n")[0].slice(0, 40), folder: chatFolder.value, folders: folders.value });
+      chats.value = await listChats();
+    }
+    // Before the notes are used up: if this fails, the next message still needs them.
+    taskId = await invoke<number>("begin_task", { chat: chatId.value });
+    let text = undoNotes + note + task;
+    undoNotes = "";
+    if (JSON.stringify(knownFolders) !== JSON.stringify(folders.value)) {
+      knownFolders = folders.value;
+      text = foldersNote(folders.value) + text;
+      await save({ type: "folders", folders: folders.value });
+    }
+    r = await runTask({
+      task: text,
+      history,
+      promptFolders,
+      about: chatFolder.value.path,
+      approve,
+      mode,
+      signal: stopper.signal,
+      inbox: inbox.value,
+      onMessage(m) {
+        said.push(m);
+        void save({ type: "message", ...m });
+        changed += show(entries.value, m, folders.value);
+        void scrollDown();
+      },
+    });
+  } catch (e) {
+    broke = e;
   }
-  let text = undoNotes + note + task;
-  undoNotes = "";
-  if (JSON.stringify(knownFolders) !== JSON.stringify(folders.value)) {
-    knownFolders = folders.value;
-    text = foldersNote(folders.value) + text;
-    await save({ type: "folders", folders: folders.value });
+  const sent = said.length > 0;
+  try {
+    stopping.value = false;
+    if (sent) history = repairHistory([...history, ...said]);
+    if (!r) {
+      const what = sent ? "程序出错了，没能做完。做完的步骤会保留，可以再试一次。" : "程序出错了，还没开始做。可以再试一次。";
+      await add({ kind: "notice", text: `${what}\n${broke?.message ?? broke}` });
+    } else if (r.status === "stopped") await add({ kind: "assistant", text: "已停止，做完的部分会保留。" });
+    else if (r.status !== "done") {
+      if (r.error?.startsWith("401")) await editKey("这个 key 用不了，可能填错了或已失效。请在下面换一个。");
+      else await add({ kind: "notice", text: [STOPPED[r.status], r.error].filter(Boolean).join("\n") });
+    }
+    if (changed) await add({ kind: "undo", task: taskId, chat: chatId.value, count: changed, done: false });
+    // A plan that could not be started is still there to start.
+    planReady.value = sent ? mode === "plan" && r?.status === "done" : note === GO_NOTE;
+    if (planReady.value) await scrollDown();
+  } finally {
+    // Whatever the model never got to see goes back into the box, but not the words of the plan button.
+    prompt.value = [sent || note ? "" : task, ...inbox.value.splice(0), prompt.value].filter(Boolean).join(" ");
+    busy.value = false;
   }
-  let changed = 0;
-  const taskId = await invoke<number>("begin_task", { chat: chatId.value });
-  const r = await runTask({
-    task: text,
-    history,
-    promptFolders,
-    about: chatFolder.value.path,
-    approve,
-    mode,
-    signal: stopper.signal,
-    inbox: inbox.value,
-    onMessage(m) {
-      void save({ type: "message", ...m });
-      changed += show(entries.value, m, folders.value);
-      void scrollDown();
-    },
-  });
-  stopping.value = false;
-  history = repairHistory(r.messages);
-  if (r.status === "stopped") await add({ kind: "assistant", text: "已停止，做完的部分会保留。" });
-  else if (r.status !== "done") {
-    if (r.error?.startsWith("401")) await editKey("这个 key 用不了，可能填错了或已失效。请在下面换一个。");
-    else await add({ kind: "notice", text: [STOPPED[r.status], r.error].filter(Boolean).join("\n") });
-  }
-  if (changed) await add({ kind: "undo", task: taskId, chat: chatId.value, count: changed, done: false });
-  planReady.value = mode === "plan" && r.status === "done";
-  if (planReady.value) await scrollDown();
-  // Whatever the model never got to see goes back into the box.
-  prompt.value = [...inbox.value.splice(0), prompt.value].filter(Boolean).join(" ");
-  busy.value = false;
   chats.value = await listChats();
   await refreshFiles();
   (keyBox.value ?? promptBox.value)?.focus();

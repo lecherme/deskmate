@@ -10,7 +10,7 @@ import type {
   Usage,
 } from "./types.js";
 
-export type RunStatus = "done" | "max_steps" | "truncated" | "error" | "loop" | "stopped";
+export type RunStatus = "done" | "max_steps" | "truncated" | "error" | "bad_reply" | "loop" | "stopped";
 
 // plan: inspect only, no file changes. craft: full tool set.
 export type Mode = "plan" | "craft";
@@ -86,6 +86,9 @@ export async function runAgent(opts: RunOptions): Promise<RunResult> {
       if (signal?.aborted) return { status: "stopped", text, messages, steps: step, usage };
       return { status: "error", text, messages, steps: step, usage, error: String(e) };
     }
+    if (!isWhole(res.content)) {
+      return { status: signal?.aborted ? "stopped" : "bad_reply", text, messages, steps: step, usage };
+    }
     usage.input += res.usage.input;
     usage.output += res.usage.output;
     // Keep every block, including thinking, exactly as the model sent it, apart from unusable call ids.
@@ -146,6 +149,15 @@ export const PLAN_NOTE =
 // Goes in front of what the user said mid-run; the chat finds those messages by it.
 export const INTERJECT_NOTE =
   "[deskmate] The user sent this while you were working. Steps marked INTERRUPTED were not run. Follow the new message, and carry on with the rest of the task unless it says otherwise.\n\n";
+
+// A broken reply never joins the conversation: nothing here could use it, and the API would
+// reject every later request that contains it.
+function isWhole(content: unknown): content is ContentBlock[] {
+  return Array.isArray(content) && content.every((b) =>
+    typeof b?.type === "string" &&
+    (b.type !== "text" || typeof b.text === "string") &&
+    (b.type !== "tool_use" || (typeof b.name === "string" && b.name !== "")));
+}
 
 // Approvals, results and the chat all find a call by its id. If two calls shared one, the user's
 // yes to one would count for the other, so a missing or repeated id is replaced by a new one.

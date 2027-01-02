@@ -355,3 +355,113 @@ it("shows which of two folders with the same name a file to delete is in", async
   ui.answer(false);
   await sending;
 });
+
+const ready = (ui: any) => [ui.busy, ui.stopping, ui.inbox.length, ui.asks.length];
+
+it.each([
+  ["nothing", null],
+  ["no content", { stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }],
+  ["no content and no usage", {}],
+  ["text instead of a list", { ...reply(), content: "hello" }],
+  ["an empty block", { ...reply(), content: [null] }],
+  ["a text block without text", reply({ type: "text" })],
+  ["a tool call without a name", reply({ type: "tool_use", id: "t2", input: {} })],
+])("says in plain words that a reply is broken, and keeps what was done: %s", async (_name, broken) => {
+  const ui = await open();
+  rust.commands.move_file = () => "Moved";
+  rust.commands.complete = () => (called("complete").length === 1 ? reply(use("move_file", { from: "a.txt", to: "b.txt" })) : broken);
+  await send(ui, "rename a.txt");
+
+  expect(ready(ui)).toEqual([false, false, 0, 0]);
+  expect(ui.entries.find((e: any) => e.kind === "step").state).toBe("ok");
+  const notice = ui.entries.findLast((e: any) => e.kind === "notice").text;
+  expect(notice).toContain("再试");
+  expect(notice).not.toMatch(/[a-z]/i);
+  expect(ui.undoable).toMatchObject({ count: 1, done: false });
+
+  // The next message is an ordinary one, and the model still knows what it did.
+  rust.commands.complete = () => reply(say("ok"));
+  await send(ui, "go on");
+  const sent = JSON.stringify(called("complete").at(-1).body.messages);
+  expect(sent).toContain("rename a.txt");
+  expect(sent).toContain("Moved");
+  expect(ui.entries.at(-1).text).toBe("ok");
+});
+
+it("gives back what the user typed meanwhile when a reply is broken", async () => {
+  const ui = await open();
+  const answer = held<unknown>();
+  rust.commands.complete = () => answer.promise;
+  const sending = send(ui, "first");
+  await vi.waitFor(() => expect(called("complete")).toHaveLength(1));
+  await send(ui, "second");
+  answer.release({ ...reply(), content: undefined });
+  await sending;
+  expect(ready(ui)).toEqual([false, false, 0, 0]);
+  expect(ui.prompt).toBe("second");
+});
+
+it.each(["list_chats", "begin_task"])("is usable again and gives the message back when %s fails", async (cmd) => {
+  const ui = await open();
+  const before = rust.commands[cmd];
+  const wait = held<void>();
+  const count = called(cmd).length;
+  rust.commands[cmd] = () => wait.promise.then(() => { throw "disk full"; });
+  const sending = send(ui, "tidy up");
+  await vi.waitFor(() => expect(called(cmd).length).toBeGreaterThan(count));
+  await send(ui, "and be quick");
+  ui.stop();
+  rust.commands[cmd] = before;
+  wait.release();
+  await sending.catch(() => {});
+
+  expect(ready(ui)).toEqual([false, false, 0, 0]);
+  expect(ui.prompt).toBe("tidy up and be quick");
+  expect(ui.entries.at(-1)).toMatchObject({ kind: "notice", text: expect.stringContaining("disk full") });
+  expect(called("complete")).toEqual([]);
+  await ui.send();
+  expect(called("complete")).toHaveLength(1);
+});
+
+it("keeps the note about an undo for the next try when a task can't start", async () => {
+  const ui = await open();
+  rust.commands.move_file = () => "Moved";
+  rust.commands.undo_task = () => ({ restored: 1, back: [], failed: [], unsure: [] });
+  rust.commands.complete = () => (called("complete").length === 1 ? reply(use("move_file", { from: "a.txt", to: "b.txt" })) : reply(say("ok")));
+  await send(ui, "rename a.txt");
+  await ui.undo(ui.undoable);
+  const before = rust.commands.begin_task;
+  rust.commands.begin_task = () => { throw "disk full"; };
+  await send(ui, "next").catch(() => {});
+  rust.commands.begin_task = before;
+  await ui.send();
+  const last = called("complete").at(-1).body.messages.at(-1).content;
+  expect(last).toMatch(/^\[deskmate\][^]*next$/);
+});
+
+it("offers the plan again when it can't be started", async () => {
+  const ui = await open();
+  ui.planFirst = true;
+  await send(ui, "tidy up");
+  expect(ui.planReady).toBe(true);
+  rust.commands.begin_task = () => { throw "disk full"; };
+  await ui.startPlan().catch(() => {});
+  expect([ready(ui), ui.planReady, ui.prompt]).toEqual([[false, false, 0, 0], true, ""]);
+});
+
+it("keeps what was done when the app itself fails in the middle of a task", async () => {
+  const ui = await open();
+  rust.commands.move_file = () => "Moved";
+  rust.commands.file_id = () => "1";
+  // Asking about the second step breaks: its path can't be turned into text.
+  const path = { toString: () => { throw new Error("boom"); } };
+  rust.commands.complete = () => (called("complete").length === 1
+    ? reply(use("move_file", { from: "a.txt", to: "b.txt" }))
+    : reply({ ...use("delete_file", { path }), id: "t2" }));
+  await send(ui, "rename a.txt").catch(() => {});
+  expect(ready(ui)).toEqual([false, false, 0, 0]);
+  expect(ui.undoable).toMatchObject({ count: 1, done: false });
+  rust.commands.complete = () => reply(say("ok"));
+  await send(ui, "go on");
+  expect(JSON.stringify(called("complete").at(-1).body.messages)).toContain("Moved");
+});
